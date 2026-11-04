@@ -847,6 +847,7 @@ class StageDiffusionProcManager:
         omni_coordinator_address: str | None = None,
         omni_stage_id: int | None = None,
         omni_replica_id: int = 0,
+        wait_until_started: bool = True,
     ) -> None:
         self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
         handshake_address = handshake_address or get_open_zmq_ipc_path()
@@ -881,10 +882,11 @@ class StageDiffusionProcManager:
         self.addresses = addresses
         self.manager_stopped = False
         self.failed_proc_name: str | None = None
-
+        self._handshake_address = handshake_address
+        self._stage_init_timeout = stage_init_timeout
+        self._startup_ready = False
         try:
             proc.start()
-            self._wait_until_started(handshake_address, stage_init_timeout)
         except Exception as exc:
             if self.sharing_workers is None:
                 raise
@@ -895,6 +897,26 @@ class StageDiffusionProcManager:
             except Exception:
                 logger.exception("Shared consumer startup cleanup is unconfirmed")
             raise ConsumerStartupError(str(exc), registry=self.sharing_workers) from exc
+        if wait_until_started:
+            self.wait_until_started()
+
+    def wait_until_started(self) -> None:
+        """Block until the subprocess reports READY; safe to call once."""
+        if self._startup_ready:
+            return
+        try:
+            self._wait_until_started(self._handshake_address, self._stage_init_timeout)
+        except Exception as exc:
+            if self.sharing_workers is None:
+                raise
+            from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerStartupError
+
+            try:
+                self.sharing_workers.terminate(timeout=10.0)
+            except Exception:
+                logger.exception("Shared consumer startup cleanup is unconfirmed")
+            raise ConsumerStartupError(str(exc), registry=self.sharing_workers) from exc
+        self._startup_ready = True
 
     @classmethod
     def launch_headless(
@@ -932,6 +954,9 @@ class StageDiffusionProcManager:
         self.addresses = addresses
         self.manager_stopped = False
         self.failed_proc_name = None
+        self._handshake_address = handshake_address
+        self._stage_init_timeout = 0
+        self._startup_ready = False
         return self
 
     def _wait_until_started(self, handshake_address: str, stage_init_timeout: int) -> None:
