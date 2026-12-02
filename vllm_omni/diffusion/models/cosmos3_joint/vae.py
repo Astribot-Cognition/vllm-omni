@@ -32,8 +32,14 @@ class JointWanVAE(nn.Module):
         super().__init__()
         self.vae = vae
         config = vae.config
-        self.register_buffer("latents_mean", torch.tensor(config.latents_mean, dtype=torch.float32), persistent=False)
-        self.register_buffer("latents_std", torch.tensor(config.latents_std, dtype=torch.float32), persistent=False)
+        # Match the reference: the statistics are materialised in the VAE dtype on
+        # the CPU, and the reciprocal is taken there too. Computing it later on the
+        # GPU rounds the reciprocal differently and shifts the latent by a ulp.
+        dtype = next(vae.parameters()).dtype
+        mean = torch.tensor(config.latents_mean, dtype=dtype)
+        inv_std = 1.0 / torch.tensor(config.latents_std, dtype=dtype)
+        self.register_buffer("latents_mean", mean, persistent=False)
+        self.register_buffer("latents_inv_std", inv_std, persistent=False)
 
     @classmethod
     def from_export(
@@ -58,9 +64,11 @@ class JointWanVAE(nn.Module):
         return wrapper
 
     def _prepare(self, noise: torch.Tensor) -> torch.Tensor:
-        mean = self.latents_mean.reshape(1, -1, 1, 1, 1)
-        std = self.latents_std.reshape(1, -1, 1, 1, 1)
-        return (noise * std.to(noise.dtype) + mean.to(noise.dtype)).to(next(self.vae.parameters()).dtype)
+        # Denormalise in the latent's own (fp32) dtype; the decoder then gets the
+        # VAE dtype.
+        std = (1.0 / self.latents_inv_std.float()).reshape(1, -1, 1, 1, 1)
+        mean = self.latents_mean.float().reshape(1, -1, 1, 1, 1)
+        return (noise.float() * std + mean).to(next(self.vae.parameters()).dtype)
 
     @torch.no_grad()
     def encode(self, pixels: torch.Tensor) -> torch.Tensor:
@@ -72,10 +80,8 @@ class JointWanVAE(nn.Module):
             latent_dist = getattr(posterior, "latent_dist", posterior)
             mode = getattr(latent_dist, "mode", None)
             raw = mode() if callable(mode) else latent_dist
-            # Multiply by the reciprocal, as the reference does: dividing in
-            # bf16 rounds differently and shifts the latent by an ulp.
-            mean = self.latents_mean.to(dtype).reshape(1, -1, 1, 1, 1)
-            inv_std = (1.0 / self.latents_std.to(dtype)).reshape(1, -1, 1, 1, 1)
+            mean = self.latents_mean.reshape(1, -1, 1, 1, 1)
+            inv_std = self.latents_inv_std.reshape(1, -1, 1, 1, 1)
             standardised = (raw - mean) * inv_std
         return standardised.float()
 
