@@ -27,6 +27,7 @@ from vllm_omni.diffusion.models.cosmos3_joint.backbone import (
     load_joint_weights,
 )
 from vllm_omni.diffusion.models.cosmos3_joint.packing import EditPack, edit_pack, fit_tokens
+from vllm_omni.diffusion.models.cosmos3_joint.vae import JointWanVAE
 from vllm_omni.diffusion.models.cosmos3_joint.readout import (
     ReadoutConfig,
     ReadoutHeads,
@@ -108,6 +109,18 @@ class Cosmos3JointPipeline:
         self.readout, self.readout_config = load_readout_component(
             self.model_path, self.config.hidden_size, device=self.device
         )
+        self.vae = JointWanVAE.from_export(self.model_path, device=self.device, dtype=torch.bfloat16)
+
+    # -- canvas -----------------------------------------------------------------
+    @torch.no_grad()
+    def encode_canvas(self, pixels: torch.Tensor) -> torch.Tensor:
+        """Canvas pixels in ``[-1, 1]`` → fp32 latent for the sampling loop."""
+        return self.vae.encode(pixels)
+
+    @torch.no_grad()
+    def decode_latent(self, latent: torch.Tensor) -> torch.Tensor:
+        """Latent → canvas pixels in ``[0, 1]``; the caller crops the content."""
+        return self.vae.decode(latent)
 
     # -- pack -------------------------------------------------------------------
     def pack(self, input_ids: list[int], *, text_max: int | None, pad_token_id: int) -> EditPack:
