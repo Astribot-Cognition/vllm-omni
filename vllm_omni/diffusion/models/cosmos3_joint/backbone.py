@@ -440,6 +440,10 @@ def load_joint_weights(
     Every tensor the towers own must be present. ``lm_head`` and the unused
     audio/action heads are skipped on purpose and reported back to the caller.
     The timestep embedder stays fp32, matching the reference run.
+
+    Build the module on the CPU and let this loader move it: constructing it on
+    the GPU first materialises every parameter in fp32 (about 54 GiB for this
+    checkpoint) before the cast to bf16.
     """
     embed = state.get("embed_tokens.weight")
     if embed is None:
