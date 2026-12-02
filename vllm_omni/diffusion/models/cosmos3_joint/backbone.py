@@ -391,7 +391,8 @@ class Cosmos3JointBackbone(nn.Module):
         state: UndState,
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        return_hidden: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """One generation step: predict the velocity for ``noisy_latent``.
 
         ``attention_mask`` is the pack's text padding mask (``[1, 1, 1, seq]``,
@@ -416,8 +417,12 @@ class Cosmos3JointBackbone(nn.Module):
             hidden_states = layer.forward_gen(
                 hidden_states, cos, sin, cached_key, cached_value, attention_mask
             )
-        predicted = self.proj_out(self.norm_moe_gen(hidden_states)[state.vision.shape[0] :])
-        return self.unpatchify(predicted, grid=self.grid)
+        final_hidden = self.norm_moe_gen(hidden_states)
+        predicted = self.proj_out(final_hidden[state.vision.shape[0] :])
+        velocity = self.unpatchify(predicted, grid=self.grid)
+        if return_hidden:
+            return velocity, final_hidden
+        return velocity
 
 
 SKIPPED_PREFIXES = ("lm_head.", "audio_", "action_")
