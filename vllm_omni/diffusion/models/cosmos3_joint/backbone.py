@@ -1,26 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Understanding tower of the joint Cosmos3-Nano model.
+"""Joint Cosmos3-Nano backbone: understanding and generation in one layer stack.
 
-The joint model runs two decoder streams over one packed sequence: a causal
-understanding stream over ``[source vision | text]`` and a generation stream
-over ``[clean source vision | noisy target vision]``. This module implements the
-understanding stream only; it is what the readout heads decode from.
+The checkpoint packs both towers into one transformer: every layer holds the
+causal understanding projections and the generation cross-attention projections
+side by side. The joint model keeps that layout (so the weights load by name)
+but runs the towers in two passes:
 
-The layer numerics follow the diffusers ``Cosmos3OmniTransformer`` the
-checkpoint was trained with, not the TRT-LLM port in ``models/cosmos3``:
+``forward_und`` runs ``[source vision | text]`` once per request and returns the
+per-layer K/V the generation stream cross-attends to; ``forward_gen`` then runs
+``[clean source vision | noisy target vision]`` for one sigma, reusing them. The
+two passes match the reference's packed pass because the understanding stream
+never reads the generation stream.
 
-* RMSNorm normalises in fp32 and multiplies by an fp32 weight before casting the
-  result back, so the normalisation sees more than bf16 precision.
-* Rotary embeddings are computed in fp32 from the mRoPE position ids and cast to
-  the residual dtype, with the H and W frequency chunks interleaved into the T
-  chunk exactly as ``apply_interleaved_mrope`` does.
-* Attention is causal over the understanding stream, with grouped-query sharing
-  (32 query heads over 8 key/value heads) and no bias in the projections.
+Numerics follow the diffusers ``Cosmos3OmniTransformer`` the checkpoint was
+trained with:
 
-No tensor or sequence parallelism: the whole model runs on one device, and the
-weights are stored under the checkpoint's own parameter names so loading is a
-prefix-filtered ``load_state_dict``.
+* RMSNorm normalises in fp32, casts to the weight dtype, then scales.
+* Rotary frequencies stay fp32 across ``.to(dtype)``; angles are computed in
+  fp32 and only cos/sin are cast.
+* Attention is grouped-query SDPA (32 query heads over 8 key/value heads) with
+  ``scale = 1/sqrt(head_dim)`` and no projection bias.
+
+No tensor or sequence parallelism: the model runs on one device and keeps the
+checkpoint's parameter names.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ from torch import nn
 
 @dataclass(frozen=True)
 class JointBackboneConfig:
-    """The subset of ``transformer/config.json`` the understanding tower needs."""
+    """The subset of ``transformer/config.json`` the towers need."""
 
     hidden_size: int
     num_hidden_layers: int
@@ -51,6 +54,7 @@ class JointBackboneConfig:
     rms_norm_eps: float
     rope_theta: float
     rope_axes_dim: tuple[int, int, int]
+    timestep_scale: float = 0.001
     hidden_act: str = "silu"
 
     @classmethod
@@ -67,6 +71,7 @@ class JointBackboneConfig:
             rms_norm_eps=float(raw["rms_norm_eps"]),
             rope_theta=float(raw["rope_theta"]),
             rope_axes_dim=tuple(int(value) for value in raw["rope_axes_dim"]),
+            timestep_scale=float(raw.get("timestep_scale", 0.001)),
             hidden_act=str(raw.get("hidden_act", "silu")),
         )
 
@@ -80,7 +85,7 @@ class JointBackboneConfig:
 
 
 class JointRMSNorm(nn.Module):
-    """RMSNorm that normalises in fp32 and scales by an fp32 copy of its weight."""
+    """RMSNorm that normalises in fp32 and scales in the weight's dtype."""
 
     def __init__(self, dim: int, eps: float):
         super().__init__()
@@ -88,9 +93,6 @@ class JointRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # Match diffusers RMSNorm: normalise in fp32, cast to the weight's dtype,
-        # then scale. Casting before the multiply (rather than after) is what the
-        # checkpoint was trained with.
         variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
         if self.weight.dtype in (torch.float16, torch.bfloat16):
@@ -99,7 +101,7 @@ class JointRMSNorm(nn.Module):
 
 
 class JointMLP(nn.Module):
-    """SwiGLU feed-forward used by the understanding stream."""
+    """SwiGLU feed-forward."""
 
     def __init__(self, hidden_size: int, intermediate_size: int):
         super().__init__()
@@ -111,12 +113,35 @@ class JointMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
 
 
+class JointTimestepEmbedding(nn.Module):
+    """Sine/cosine features followed by the two-layer SiLU MLP, both fp32."""
+
+    def __init__(self, hidden_size: int, num_channels: int = 256, max_period: float = 10000.0):
+        super().__init__()
+        self.half_dim = num_channels // 2
+        self.max_period = max_period
+        self.linear_1 = nn.Linear(num_channels, hidden_size, bias=True)
+        self.linear_2 = nn.Linear(hidden_size, hidden_size, bias=True)
+        self.act = nn.SiLU()
+
+    def features(self, timesteps: torch.Tensor) -> torch.Tensor:
+        exponent = -math.log(self.max_period) * torch.arange(self.half_dim, dtype=torch.float32)
+        exponent = exponent / self.half_dim
+        frequencies = torch.exp(exponent).to(timesteps.device)
+        arguments = timesteps.float()[:, None] * frequencies[None, :]
+        embedding = torch.cat([torch.sin(arguments), torch.cos(arguments)], dim=-1)
+        return torch.cat([embedding[:, self.half_dim :], embedding[:, : self.half_dim]], dim=-1)
+
+    def forward(self, timesteps: torch.Tensor) -> torch.Tensor:
+        features = self.features(timesteps).to(self.linear_1.weight.dtype)
+        return self.linear_2(self.act(self.linear_1(features)))
+
+
 class JointRotaryEmbedding(nn.Module):
     """mRoPE cos/sin for the joint sequence.
 
-    ``position_ids`` is ``[3, N]`` in ``(t, h, w)`` order. Frequencies are
-    computed in fp32 and only then cast, because bf16 cannot represent
-    consecutive integer positions past 256.
+    ``position_ids`` is ``[3, N]`` in ``(t, h, w)`` order. Frequencies stay fp32:
+    a bf16 frequency rounds every angle by a position-dependent amount.
     """
 
     def __init__(self, head_dim: int, rope_theta: float, rope_axes_dim: tuple[int, int, int]):
@@ -127,15 +152,8 @@ class JointRotaryEmbedding(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def _apply(self, fn, recurse: bool = True):
-        """Keep the frequencies in fp32 across ``.to(dtype)``.
-
-        The reference keeps them fp32: casting them to bf16 rounds every angle,
-        which drifts with the position index and changes the attention output.
-        """
         reference = self.inv_freq
         super()._apply(fn, recurse)
-        # Restore the pre-cast fp32 values: casting to bf16 first and widening
-        # back would keep the rounding this override exists to avoid.
         self.inv_freq = reference.to(self.inv_freq.device)
         return self
 
@@ -158,8 +176,7 @@ class JointRotaryEmbedding(nn.Module):
             freqs = inv_freq @ positions
         freqs = self._interleave(freqs.transpose(2, 3))
         emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos()
-        sin = emb.sin()
+        cos, sin = emb.cos(), emb.sin()
         if not batched:
             cos, sin = cos.squeeze(0), sin.squeeze(0)
         return cos.to(dtype=dtype), sin.to(dtype=dtype)
@@ -170,75 +187,156 @@ def rotate_half(hidden: torch.Tensor) -> torch.Tensor:
     return torch.cat((-hidden[..., half:], hidden[..., :half]), dim=-1)
 
 
-class JointUndAttention(nn.Module):
-    """Causal self-attention of the understanding stream."""
+def _apply_rope(hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    return hidden * cos.unsqueeze(1) + rotate_half(hidden) * sin.unsqueeze(1)
+
+
+def _gqa_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    causal: bool,
+    attn_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Grouped-query SDPA over ``[S, H, D]`` tensors, returned as ``[S, H*D]``.
+
+    ``attn_mask`` follows SDPA: broadcastable to ``[1, 1, S, S_kv]`` with True
+    marking the keys a query may read. The generation stream uses it to hide the
+    right-padded text keys the reference masks out.
+    """
+    query, key, value = (tensor.transpose(0, 1).unsqueeze(0) for tensor in (query, key, value))
+    out = F.scaled_dot_product_attention(
+        query, key, value, attn_mask=attn_mask, is_causal=causal, enable_gqa=True
+    )
+    return out.squeeze(0).transpose(0, 1).flatten(-2, -1)
+
+
+class JointAttention(nn.Module):
+    """Both projection sets the checkpoint stores under ``self_attn``.
+
+    The understanding stream owns ``to_q/k/v/out`` with per-head q/k norms and a
+    causal self-attention; the generation stream owns ``add_q/k/v_proj`` with
+    their own norms and cross-attends to ``[understanding K/V | own K/V]``.
+    """
 
     def __init__(self, config: JointBackboneConfig):
         super().__init__()
-        heads = config.num_attention_heads
-        kv_heads = config.num_key_value_heads
-        head_dim = config.head_dim
+        heads, kv_heads, head_dim = config.num_attention_heads, config.num_key_value_heads, config.head_dim
+        hidden_size = config.hidden_size
         self.num_attention_heads = heads
         self.num_key_value_heads = kv_heads
         self.head_dim = head_dim
-        hidden_size = config.hidden_size
         self.to_q = nn.Linear(hidden_size, heads * head_dim, bias=False)
         self.to_k = nn.Linear(hidden_size, kv_heads * head_dim, bias=False)
         self.to_v = nn.Linear(hidden_size, kv_heads * head_dim, bias=False)
         self.to_out = nn.Linear(heads * head_dim, hidden_size, bias=False)
         self.norm_q = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
         self.norm_k = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
+        self.add_q_proj = nn.Linear(hidden_size, heads * head_dim, bias=False)
+        self.add_k_proj = nn.Linear(hidden_size, kv_heads * head_dim, bias=False)
+        self.add_v_proj = nn.Linear(hidden_size, kv_heads * head_dim, bias=False)
+        self.to_add_out = nn.Linear(heads * head_dim, hidden_size, bias=False)
+        self.norm_added_q = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
+        self.norm_added_k = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
 
-    def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def und(
+        self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         length = hidden_states.shape[0]
         query = self.norm_q(self.to_q(hidden_states).view(length, self.num_attention_heads, self.head_dim))
         key = self.norm_k(self.to_k(hidden_states).view(length, self.num_key_value_heads, self.head_dim))
         value = self.to_v(hidden_states).view(length, self.num_key_value_heads, self.head_dim)
+        query = _apply_rope(query, cos, sin)
+        key = _apply_rope(key, cos, sin)
+        return self.to_out(_gqa_attention(query, key, value, causal=True)), key, value
 
-        cos = cos.unsqueeze(1)
-        sin = sin.unsqueeze(1)
-        query = query * cos + rotate_half(query) * sin
-        key = key * cos + rotate_half(key) * sin
+    def gen(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cached_key: torch.Tensor,
+        cached_value: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        length = hidden_states.shape[0]
+        query = self.norm_added_q(self.add_q_proj(hidden_states).view(length, self.num_attention_heads, self.head_dim))
+        key = self.norm_added_k(self.add_k_proj(hidden_states).view(length, self.num_key_value_heads, self.head_dim))
+        value = self.add_v_proj(hidden_states).view(length, self.num_key_value_heads, self.head_dim)
+        query = _apply_rope(query, cos, sin)
+        key = _apply_rope(key, cos, sin)
+        return self.to_add_out(
+            _gqa_attention(
+                query,
+                torch.cat([cached_key, key], dim=0),
+                torch.cat([cached_value, value], dim=0),
+                causal=False,
+                attn_mask=attn_mask,
+            )
+        )
 
-        query, key, value = (tensor.transpose(0, 1).unsqueeze(0) for tensor in (query, key, value))
-        out = F.scaled_dot_product_attention(query, key, value, is_causal=True, enable_gqa=True)
-        out = out.squeeze(0).transpose(0, 1).flatten(-2, -1)
-        return self.to_out(out)
 
-
-class JointUndLayer(nn.Module):
-    """One understanding-stream decoder layer (attention, then SwiGLU)."""
+class JointLayer(nn.Module):
+    """One decoder layer holding both pre-norm streams, mirroring the checkpoint."""
 
     def __init__(self, config: JointBackboneConfig):
         super().__init__()
         self.input_layernorm = JointRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = JointRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.self_attn = JointUndAttention(config)
+        self.input_layernorm_moe_gen = JointRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm_moe_gen = JointRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.self_attn = JointAttention(config)
         self.mlp = JointMLP(config.hidden_size, config.intermediate_size)
+        self.mlp_moe_gen = JointMLP(config.hidden_size, config.intermediate_size)
 
-    def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        hidden_states = hidden_states + self.self_attn(self.input_layernorm(hidden_states), cos, sin)
-        return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+    def forward_und(
+        self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        attention, key, value = self.self_attn.und(self.input_layernorm(hidden_states), cos, sin)
+        hidden_states = hidden_states + attention
+        return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states)), key, value
+
+    def forward_gen(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cached_key: torch.Tensor,
+        cached_value: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        attention = self.self_attn.gen(
+            self.input_layernorm_moe_gen(hidden_states), cos, sin, cached_key, cached_value, attn_mask
+        )
+        hidden_states = hidden_states + attention
+        return hidden_states + self.mlp_moe_gen(self.post_attention_layernorm_moe_gen(hidden_states))
 
 
-class Cosmos3JointUndBackbone(nn.Module):
-    """``[source vision | text]`` understanding tower.
+@dataclass
+class UndState:
+    """What ``forward_und`` hands to every generation step."""
 
-    Parameter names match the checkpoint, so the export loads with a plain
-    prefix-filtered ``load_state_dict``:
+    hidden: torch.Tensor
+    vision: torch.Tensor
+    caches: list[tuple[torch.Tensor, torch.Tensor]]
 
-    ``embed_tokens``, ``proj_in``, ``layers.{i}.{input_layernorm,
-    post_attention_layernorm,self_attn.*,mlp.*}``, ``norm``.
-    """
+
+class Cosmos3JointBackbone(nn.Module):
+    """Both towers of the joint model, sharing one embedding and one rotary table."""
 
     def __init__(self, config: JointBackboneConfig):
         super().__init__()
         self.config = config
         self.embed_tokens = nn.Embedding(1, config.hidden_size)  # resized by the loader
         self.proj_in = nn.Linear(config.patch_latent_dim, config.hidden_size, bias=True)
-        self.layers = nn.ModuleList(JointUndLayer(config) for _ in range(config.num_hidden_layers))
+        self.proj_out = nn.Linear(config.hidden_size, config.patch_latent_dim, bias=True)
+        self.layers = nn.ModuleList(JointLayer(config) for _ in range(config.num_hidden_layers))
         self.norm = JointRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm_moe_gen = JointRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.time_embedder = JointTimestepEmbedding(config.hidden_size)
         self.rotary = JointRotaryEmbedding(config.head_dim, config.rope_theta, config.rope_axes_dim)
+        self.grid: tuple[int, int] | None = None
 
     def patchify(self, latent: torch.Tensor) -> torch.Tensor:
         """``[1, C, T, H, W]`` → ``[T*Hp*Wp, C*p*p]`` in the checkpoint's order."""
@@ -247,26 +345,28 @@ class Cosmos3JointUndBackbone(nn.Module):
         channels, time, height, width = latent.shape
         if height % patch or width % patch:
             raise ValueError(f"latent {height}x{width} is not a multiple of the patch size {patch}")
-        patches_h, patches_w = height // patch, width // patch
-        reshaped = latent.reshape(channels, time, patches_h, patch, patches_w, patch)
+        reshaped = latent.reshape(channels, time, height // patch, patch, width // patch, patch)
         return torch.einsum("cthpwq->thwpqc", reshaped).reshape(-1, patch * patch * channels)
 
-    def forward(
+    def unpatchify(self, patches: torch.Tensor, *, grid: tuple[int, int], time: int = 1) -> torch.Tensor:
+        """``[T*Hp*Wp, C*p*p]`` → ``[1, C, T, H, W]``."""
+        patch = self.config.latent_patch_size
+        channels = self.config.latent_channel
+        height, width = grid
+        reshaped = patches.reshape(time, height, width, patch, patch, channels)
+        latent = torch.einsum("thwpqc->cthpwq", reshaped)
+        return latent.reshape(1, channels, time, height * patch, width * patch)
+
+    def forward_und(
         self,
         source_latent: torch.Tensor,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        """Run the tower over ``[source vision | text]`` and return the final norm.
-
-        ``source_latent`` is the encoded reference frame ``[1, C, 1, H, W]``,
-        ``input_ids`` the packed prompt ``[L]``, and ``position_ids`` the mRoPE
-        ids ``[3, N]`` whose first ``N - L`` entries belong to the vision block.
-        """
+    ) -> UndState:
+        """Run ``[source vision | text]`` once and return the K/V the GEN steps need."""
         dtype = next(self.parameters()).dtype
-        # The reference casts each vision block to the residual dtype before it is
-        # patchified, so the patchify reshape already runs in bf16.
-        vision = self.proj_in(self.patchify(source_latent.to(dtype)))
+        latent = source_latent.to(dtype)
+        vision = self.proj_in(self.patchify(latent)).to(dtype)
         text = self.embed_tokens(input_ids)
         vision_tokens = vision.shape[0]
         if position_ids.shape[-1] != vision_tokens + text.shape[0]:
@@ -274,51 +374,72 @@ class Cosmos3JointUndBackbone(nn.Module):
                 f"position ids cover {position_ids.shape[-1]} tokens but the pack has "
                 f"{vision_tokens} vision + {text.shape[0]} text"
             )
+        patch = self.config.latent_patch_size
+        self.grid = (latent.shape[-2] // patch, latent.shape[-1] // patch)
         hidden_states = torch.cat([vision, text], dim=0)
         cos, sin = self.rotary(position_ids.to(hidden_states.device), dtype=dtype)
+        caches: list[tuple[torch.Tensor, torch.Tensor]] = []
         for layer in self.layers:
-            hidden_states = layer(hidden_states, cos, sin)
-        return self.norm(hidden_states)
+            hidden_states, key, value = layer.forward_und(hidden_states, cos, sin)
+            caches.append((key, value))
+        return UndState(hidden=self.norm(hidden_states), vision=vision, caches=caches)
+
+    def forward_gen(
+        self,
+        noisy_latent: torch.Tensor,
+        sigma: torch.Tensor | float,
+        state: UndState,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """One generation step: predict the velocity for ``noisy_latent``.
+
+        ``attention_mask`` is the pack's text padding mask (``[1, 1, 1, seq]``,
+        True where a key is real). It hides the padded text keys from the
+        cross-attention, as the reference run does.
+        """
+        if self.grid is None:
+            raise RuntimeError("forward_gen needs a preceding forward_und for the patch grid")
+        dtype = next(self.parameters()).dtype
+        noisy = self.proj_in(self.patchify(noisy_latent.to(dtype))).to(dtype)
+        timesteps = torch.as_tensor(sigma, device=noisy.device).reshape(1) * 1000 * self.config.timestep_scale
+        noise_level = self.time_embedder(timesteps.expand(noisy.shape[0])).to(dtype)
+        noisy = noisy + noise_level
+        hidden_states = torch.cat([state.vision, noisy], dim=0)
+        if position_ids.shape[-1] != hidden_states.shape[0]:
+            raise ValueError(
+                f"generation position ids cover {position_ids.shape[-1]} tokens but the stream has "
+                f"{hidden_states.shape[0]}"
+            )
+        cos, sin = self.rotary(position_ids.to(hidden_states.device), dtype=dtype)
+        for layer, (cached_key, cached_value) in zip(self.layers, state.caches):
+            hidden_states = layer.forward_gen(
+                hidden_states, cos, sin, cached_key, cached_value, attention_mask
+            )
+        predicted = self.proj_out(self.norm_moe_gen(hidden_states)[state.vision.shape[0] :])
+        return self.unpatchify(predicted, grid=self.grid)
 
 
-UND_PREFIXES = ("embed_tokens.", "proj_in.", "norm.")
-UND_LAYER_PREFIXES = (
-    "input_layernorm.",
-    "post_attention_layernorm.",
-    "self_attn.to_q.",
-    "self_attn.to_k.",
-    "self_attn.to_v.",
-    "self_attn.to_out.",
-    "self_attn.norm_q.",
-    "self_attn.norm_k.",
-    "mlp.gate_proj.",
-    "mlp.up_proj.",
-    "mlp.down_proj.",
-)
+SKIPPED_PREFIXES = ("lm_head.", "audio_", "action_")
 
 
-def is_und_key(name: str) -> bool:
-    """Whether a checkpoint key belongs to the understanding tower."""
-    if name.startswith(UND_PREFIXES):
-        return True
-    if not name.startswith("layers."):
-        return False
-    parts = name.split(".", 2)
-    return len(parts) == 3 and parts[2].startswith(UND_LAYER_PREFIXES)
+def is_joint_key(name: str) -> bool:
+    """Whether a checkpoint key belongs to the joint towers (everything but the unused heads)."""
+    return not name.startswith(SKIPPED_PREFIXES)
 
 
-def load_und_weights(
-    model: Cosmos3JointUndBackbone,
+def load_joint_weights(
+    model: Cosmos3JointBackbone,
     state: dict[str, torch.Tensor],
     *,
     vocab_size: int | None = None,
     dtype: torch.dtype = torch.bfloat16,
 ) -> dict[str, Any]:
-    """Load the understanding tower from an export state dict.
+    """Load both towers from an export state dict.
 
-    Every tensor the tower owns must be present. The generation stream, the
-    output projection, ``lm_head`` and the unused audio/action heads are skipped
-    on purpose and reported back to the caller.
+    Every tensor the towers own must be present. ``lm_head`` and the unused
+    audio/action heads are skipped on purpose and reported back to the caller.
+    The timestep embedder stays fp32, matching the reference run.
     """
     embed = state.get("embed_tokens.weight")
     if embed is None:
@@ -331,27 +452,32 @@ def load_und_weights(
     wanted: dict[str, torch.Tensor] = {}
     skipped: list[str] = []
     for name, tensor in state.items():
-        if is_und_key(name):
+        if is_joint_key(name):
             wanted[name] = tensor.to(dtype)
         else:
             skipped.append(name)
     incompatible = model.load_state_dict(wanted, strict=False)
     if incompatible.missing_keys:
-        raise ValueError(f"understanding tower is missing weights: {sorted(incompatible.missing_keys)[:6]}")
+        raise ValueError(f"joint backbone is missing weights: {sorted(incompatible.missing_keys)[:6]}")
     if incompatible.unexpected_keys:
-        raise ValueError(f"unexpected weights for the understanding tower: {sorted(incompatible.unexpected_keys)[:6]}")
-    model.to(device=device, dtype=dtype).eval()
+        raise ValueError(f"unexpected weights for the joint backbone: {sorted(incompatible.unexpected_keys)[:6]}")
+    model.to(device=device, dtype=dtype)
+    model.time_embedder.to(torch.float32)
+    model.eval()
     return {"loaded": len(wanted), "skipped": len(skipped)}
 
 
 __all__ = [
-    "Cosmos3JointUndBackbone",
+    "Cosmos3JointBackbone",
+    "JointAttention",
     "JointBackboneConfig",
+    "JointLayer",
     "JointMLP",
     "JointRMSNorm",
     "JointRotaryEmbedding",
-    "JointUndAttention",
-    "JointUndLayer",
-    "load_und_weights",
+    "JointTimestepEmbedding",
+    "UndState",
+    "is_joint_key",
+    "load_joint_weights",
     "rotate_half",
 ]
