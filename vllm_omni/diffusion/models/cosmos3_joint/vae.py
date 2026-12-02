@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Wan VAE wrapper with the joint model's dtype boundaries.
+
+The VAE weights are bf16 and only the VAE sees bf16: the denoising loop runs in
+fp32, so ``encode`` hands back a fp32 latent (whose values carry bf16 precision)
+and ``decode`` denormalises in fp32 before casting into the decoder. Doing the
+denormalisation in bf16 would stack a second round-off on top of the weights.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import torch
+from torch import nn
+
+
+def _world_group_ready() -> bool:
+    try:
+        from vllm_omni.diffusion.distributed.parallel_state import get_world_group
+
+        return get_world_group() is not None
+    except Exception:
+        return False
+
+
+class JointWanVAE(nn.Module):
+    """Latent encode/decode for the joint model's trained Wan VAE."""
+
+    def __init__(self, vae: nn.Module):
+        super().__init__()
+        self.vae = vae
+        config = vae.config
+        self.register_buffer("latents_mean", torch.tensor(config.latents_mean, dtype=torch.float32), persistent=False)
+        self.register_buffer("latents_std", torch.tensor(config.latents_std, dtype=torch.float32), persistent=False)
+
+    @classmethod
+    def from_export(
+        cls,
+        model_path: str | Path,
+        *,
+        device: torch.device | str = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> JointWanVAE:
+        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
+            DistributedAutoencoderKLWan,
+            OmniAutoencoderKLWan,
+        )
+
+        # The distributed wrapper needs an initialised world group; offline
+        # scripts and tests run without one and use the plain module instead.
+        vae_cls = DistributedAutoencoderKLWan if _world_group_ready() else OmniAutoencoderKLWan
+        vae = vae_cls.from_pretrained(str(model_path), subfolder="vae", torch_dtype=dtype)
+        vae.to(device=device, dtype=dtype)
+        vae.eval()
+        wrapper = cls(vae).to(device)
+        return wrapper
+
+    def _prepare(self, noise: torch.Tensor) -> torch.Tensor:
+        mean = self.latents_mean.reshape(1, -1, 1, 1, 1)
+        std = self.latents_std.reshape(1, -1, 1, 1, 1)
+        return (noise * std.to(noise.dtype) + mean.to(noise.dtype)).to(next(self.vae.parameters()).dtype)
+
+    @torch.no_grad()
+    def encode(self, pixels: torch.Tensor) -> torch.Tensor:
+        """``[1, 3, 1, H, W]`` in ``[-1, 1]`` → fp32 latent ``[1, C, 1, H/16, W/16]``."""
+        dtype = next(self.vae.parameters()).dtype
+        inputs = pixels.to(device=next(self.vae.parameters()).device, dtype=dtype)
+        with torch.autocast(device_type=inputs.device.type, enabled=False):
+            posterior = self.vae.encode(inputs, return_dict=True)
+            latent_dist = getattr(posterior, "latent_dist", posterior)
+            mode = getattr(latent_dist, "mode", None)
+            raw = mode() if callable(mode) else latent_dist
+            # Multiply by the reciprocal, as the reference does: dividing in
+            # bf16 rounds differently and shifts the latent by an ulp.
+            mean = self.latents_mean.to(dtype).reshape(1, -1, 1, 1, 1)
+            inv_std = (1.0 / self.latents_std.to(dtype)).reshape(1, -1, 1, 1, 1)
+            standardised = (raw - mean) * inv_std
+        return standardised.float()
+
+    @torch.no_grad()
+    def decode(self, latent: torch.Tensor) -> torch.Tensor:
+        """fp32 latent → ``[1, 3, H, W]`` pixels in ``[0, 1]`` (first frame only)."""
+        dtype = next(self.vae.parameters()).dtype
+        denormalised = self._prepare(latent.float())
+        with torch.autocast(device_type=denormalised.device.type, enabled=False):
+            pixels = self.vae.decode(denormalised, return_dict=False)[0]
+        if pixels.shape[2] != 1:
+            raise ValueError(f"the joint model decodes a single frame, got {pixels.shape[2]}")
+        return (pixels[:, :, 0].float() / 2 + 0.5).clamp(0, 1)
+
+
+__all__ = ["JointWanVAE"]
