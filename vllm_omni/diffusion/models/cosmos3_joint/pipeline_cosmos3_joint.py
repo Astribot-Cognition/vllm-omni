@@ -35,10 +35,11 @@ from vllm_omni.diffusion.models.cosmos3_joint.readout import (
     readout_payload,
 )
 
+# The served canvas. Its content region, the resize and the final crop belong to
+# the caller: the client builds this canvas and crops the reply back to the
+# content, so the server never resamples.
 CANVAS_WIDTH = 640
 CANVAS_HEIGHT = 384
-CONTENT_WIDTH = 640
-CONTENT_HEIGHT = 360
 DEFAULT_STEPS = 35
 DEFAULT_GUIDANCE = 2.5
 EDIT_FLOW_SHIFT = 5.0
@@ -189,8 +190,6 @@ class Cosmos3JointPipeline:
 __all__ = [
     "CANVAS_HEIGHT",
     "CANVAS_WIDTH",
-    "CONTENT_HEIGHT",
-    "CONTENT_WIDTH",
     "DEFAULT_GUIDANCE",
     "DEFAULT_STEPS",
     "EDIT_FLOW_SHIFT",
