@@ -26,6 +26,8 @@ from PIL import Image
 from safetensors import safe_open
 from transformers import AutoTokenizer
 
+from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin, _get_cfg_world_size_or_one
+from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_rank
 from vllm_omni.diffusion.models.cosmos3_joint.backbone import (
     Cosmos3JointBackbone,
     JointBackboneConfig,
@@ -99,7 +101,7 @@ def read_export_state(model_path: str | Path, predicate) -> dict[str, torch.Tens
     return state
 
 
-class Cosmos3JointPipeline(nn.Module):
+class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
     """Goal-image edit, readout and latent output for a joint checkpoint export."""
 
     supports_request_batch = True
@@ -229,6 +231,35 @@ class Cosmos3JointPipeline(nn.Module):
             return final, payloads[0]
         return final
 
+    def predict_noise(self, **kwargs: Any) -> torch.Tensor:
+        """One CFG branch's velocity prediction; the mixin supplies the branch kwargs."""
+        return self.backbone.forward_gen(**kwargs)
+
+    def combine_cfg_noise(
+        self,
+        positive_noise_pred: Any,
+        negative_noise_pred: Any,
+        true_cfg_scale: float,
+        cfg_normalize: bool = False,
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        """Standard CFG, combined in fp32 as the reference does."""
+
+        def to_fp32(value: Any) -> Any:
+            if isinstance(value, tuple):
+                return tuple(item.float() for item in value)
+            if isinstance(value, list):
+                return [item.float() for item in value]
+            return value.float()
+
+        return super().combine_cfg_noise(
+            to_fp32(positive_noise_pred),
+            to_fp32(negative_noise_pred),
+            true_cfg_scale,
+            cfg_normalize,
+            **({} if kwargs is None else {"kwargs": kwargs}),
+        )
+
     def generate_batch(
         self,
         *,
@@ -247,12 +278,23 @@ class Cosmos3JointPipeline(nn.Module):
         per request, and the readout pass repeats the first sigma with the
         readout seed so the heads see their own draw.
         """
-        positive_state = self.backbone.forward_und(
-            latent, positive.input_ids, positive.position_ids[:, :, : positive.und_len]
-        )
-        negative_state = self.backbone.forward_und(
-            latent, negative.input_ids, negative.position_ids[:, :, : negative.und_len]
-        )
+        # Each CFG rank runs one branch; the mixin gathers the pair every step.
+        cfg_size = _get_cfg_world_size_or_one()
+        cfg_rank = get_classifier_free_guidance_rank() if cfg_size > 1 else 0
+        scale = float(guidance.reshape(-1)[0])
+        do_true_cfg = scale != 1.0
+        # Without CFG every rank only needs the conditional branch.
+        runs_positive = cfg_size == 1 or cfg_rank == 0 or not do_true_cfg
+        positive_state = None
+        negative_state = None
+        if runs_positive:
+            positive_state = self.backbone.forward_und(
+                latent, positive.input_ids, positive.position_ids[:, :, : positive.und_len]
+            )
+        if cfg_size == 1 or not runs_positive:
+            negative_state = self.backbone.forward_und(
+                latent, negative.input_ids, negative.position_ids[:, :, : negative.und_len]
+            )
         positive_gen = positive.position_ids[:, :, positive.und_len :]
         negative_gen = negative.position_ids[:, :, negative.und_len :]
         sample = torch.cat(
@@ -271,14 +313,18 @@ class Cosmos3JointPipeline(nn.Module):
         scheduler.set_timesteps(steps, device=self.device, sigmas=sigmas)
         for timestep in scheduler.timesteps:
             sigma = (timestep / 1000).reshape(1)
-            conditional = self.backbone.forward_gen(
-                sample, sigma, positive_state, positive_gen, attention_mask=positive.attention_mask
+            velocity = self.predict_noise_maybe_with_cfg(
+                do_true_cfg,
+                scale,
+                {"noisy_latent": sample, "sigma": sigma, "state": positive_state,
+                 "position_ids": positive_gen, "attention_mask": positive.attention_mask},
+                {"noisy_latent": sample, "sigma": sigma, "state": negative_state,
+                 "position_ids": negative_gen, "attention_mask": negative.attention_mask},
+                cfg_normalize=False,
             )
-            unconditional = self.backbone.forward_gen(
-                sample, sigma, negative_state, negative_gen, attention_mask=negative.attention_mask
-            )
-            velocity = unconditional.float() + guidance * (conditional.float() - unconditional.float())
             sample = scheduler.step(velocity, timestep, sample, return_dict=False)[0]
+        if not runs_positive:
+            return sample, [{} for _ in seeds]
         payloads = self._readouts_for_batch(
             latent=latent,
             positive=positive,
@@ -361,7 +407,18 @@ class Cosmos3JointPipeline(nn.Module):
             return DiffusionOutput(output=None)
 
         step_counts = {int(getattr(sampling, "num_inference_steps", 0) or DEFAULT_STEPS) for _, sampling, _ in items}
-        if len(step_counts) > 1:
+        # CFG parallelism needs one scale for the whole wave; the batch mixes
+        # otherwise fall back to one request per forward.
+        scales = {
+            float(
+                (getattr(sampling, "extra_args", None) or {}).get("guidance_scale")
+                or getattr(sampling, "guidance_scale", 0.0)
+                or getattr(sampling, "true_cfg_scale", 0.0)
+                or DEFAULT_GUIDANCE
+            )
+            for _, sampling, _ in items
+        }
+        if len(step_counts) > 1 or len(scales) > 1:
             outputs = [self._run_batch([item])[0] for item in items]
             return outputs
 
