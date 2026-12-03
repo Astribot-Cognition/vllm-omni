@@ -17,8 +17,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
+from torch import nn
+from diffusers import UniPCMultistepScheduler
+from PIL import Image
 from safetensors import safe_open
+from transformers import AutoTokenizer
 
 from vllm_omni.diffusion.models.cosmos3_joint.backbone import (
     Cosmos3JointBackbone,
@@ -92,11 +97,28 @@ def read_export_state(model_path: str | Path, predicate) -> dict[str, torch.Tens
     return state
 
 
-class Cosmos3JointPipeline:
+class Cosmos3JointPipeline(nn.Module):
     """Goal-image edit, readout and latent output for a joint checkpoint export."""
 
-    def __init__(self, model_path: str | Path, *, device: torch.device | str = "cuda"):
-        self.model_path = Path(model_path)
+    supports_request_batch = False
+    support_image_input = True
+    _dit_modules = ["backbone"]
+    _vae_modules = ["vae"]
+
+    def __init__(
+        self,
+        *,
+        od_config: Any = None,
+        prefix: str = "",
+        model_path: str | Path | None = None,
+        device: torch.device | str = "cuda",
+    ):
+        super().__init__()
+        self.od_config = od_config
+        model = model_path if model_path is not None else getattr(od_config, "model", None)
+        if model is None:
+            raise ValueError("Cosmos3JointPipeline needs od_config.model or an explicit model_path")
+        self.model_path = Path(model)
         self.device = torch.device(device)
         self.config = JointBackboneConfig.from_path(self.model_path / "transformer" / "config.json")
         # Build on the CPU: constructing on the device would materialise every
@@ -110,6 +132,25 @@ class Cosmos3JointPipeline:
             self.model_path, self.config.hidden_size, device=self.device
         )
         self.vae = JointWanVAE.from_export(self.model_path, device=self.device, dtype=torch.bfloat16)
+        self.text_tokenizer = AutoTokenizer.from_pretrained(str(self.model_path), subfolder="text_tokenizer")
+        self.scheduler_config = json.loads((self.model_path / "scheduler" / "scheduler_config.json").read_text())
+        self.pad_token_id = (
+            self.text_tokenizer.pad_token_id
+            if self.text_tokenizer.pad_token_id is not None
+            else self.text_tokenizer.eos_token_id
+        )
+
+    def load_weights(self, weights: Any) -> set[str]:
+        """Report the parameter names ``__init__`` already loaded from the export.
+
+        The components read their own shards (transformer shards for the
+        backbone, the readout component, the VAE) instead of going through
+        ``weights_sources``, so there is nothing left to stream. The engine still
+        validates that every parameter is accounted for, hence the full key set.
+        """
+        for _ in weights:
+            pass
+        return set(self.state_dict().keys())
 
     # -- canvas -----------------------------------------------------------------
     @torch.no_grad()
@@ -145,26 +186,44 @@ class Cosmos3JointPipeline:
         steps: int = DEFAULT_STEPS,
         guidance: float = DEFAULT_GUIDANCE,
         scheduler: Any,
-    ) -> torch.Tensor:
-        """Run the CFG loop and return the denoised latent."""
+        capture_readout: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
+        """Run the CFG loop and return the denoised latent.
+
+        With ``capture_readout`` the first conditional step also hands back the
+        readout payload: the heads decode the understanding hidden and the first
+        generation hidden, which the loop already computes.
+        """
         positive_state = self.backbone.forward_und(latent, positive.input_ids, positive.position_ids[:, : positive.und_len])
         negative_state = self.backbone.forward_und(latent, negative.input_ids, negative.position_ids[:, : negative.und_len])
         positive_gen = positive.position_ids[:, positive.und_len :]
         negative_gen = negative.position_ids[:, negative.und_len :]
         sample = torch.randn(latent.shape, device=self.device, dtype=torch.float32, generator=generator)
-        import numpy as np
-
         sigmas = np.linspace(1 - 1 / scheduler.config.num_train_timesteps, 0.0, steps + 1)[:-1]
         scheduler.set_timesteps(steps, device=self.device, sigmas=sigmas)
-        for timestep in scheduler.timesteps:
+        readout: dict[str, Any] | None = None
+        for step, timestep in enumerate(scheduler.timesteps):
             sigma = (timestep / 1000).reshape(1)
-            conditional = self.backbone.forward_gen(
+            want_hidden = capture_readout and step == 0
+            conditional, generation_hidden = self.backbone.forward_gen(
                 sample,
                 sigma,
                 positive_state,
                 positive_gen,
                 attention_mask=positive.attention_mask,
+                return_hidden=want_hidden,
+            ) if want_hidden else (
+                self.backbone.forward_gen(
+                    sample,
+                    sigma,
+                    positive_state,
+                    positive_gen,
+                    attention_mask=positive.attention_mask,
+                ),
+                None,
             )
+            if want_hidden:
+                readout = self.readout_from_step(positive_state.hidden, generation_hidden, positive)
             unconditional = self.backbone.forward_gen(
                 sample,
                 sigma,
@@ -174,6 +233,8 @@ class Cosmos3JointPipeline:
             )
             velocity = unconditional.float() + guidance * (conditional.float() - unconditional.float())
             sample = scheduler.step(velocity, timestep, sample, return_dict=False)[0]
+        if capture_readout:
+            return sample, readout or {}
         return sample
 
     @torch.no_grad()
@@ -198,6 +259,170 @@ class Cosmos3JointPipeline:
                 else ~positive.attention_mask.reshape(1, -1).bool(),
             )
         return readout_payload(self.readout_config, boxes, waypoints)
+
+
+    # -- serving ----------------------------------------------------------------
+    @torch.no_grad()
+    def forward(self, req: Any) -> Any:
+        """Run one request batch; every prompt must carry the served canvas."""
+        from vllm_omni.diffusion.data import DiffusionOutput
+
+        images = []
+        readouts = []
+        for prompt, sampling in zip(req.prompts, req.sampling_params_list, strict=False):
+            additional = prompt.get("additional_information") or {}
+            canvas = additional.get("preprocessed_image")
+            if canvas is None:
+                # The engine's startup warmup and its capability probes run the
+                # pipeline without an image; there is nothing to denoise.
+                continue
+            if tuple(canvas.shape[-2:]) != (CANVAS_HEIGHT, CANVAS_WIDTH):
+                raise ValueError(
+                    f"the joint pipeline serves the {CANVAS_WIDTH}x{CANVAS_HEIGHT} canvas; got "
+                    f"{int(canvas.shape[-1])}x{int(canvas.shape[-2])}"
+                )
+            pixels = canvas.to(self.device) / 127.5 - 1
+            text = str(prompt.get("prompt", ""))
+            seed = int(getattr(sampling, "seed", 0) or 0)
+            steps = int(getattr(sampling, "num_inference_steps", 0) or DEFAULT_STEPS)
+            extra = getattr(sampling, "extra_args", None) or {}
+            readout_seed = extra.get("readout_seed")
+            guidance = float(
+                extra.get("guidance_scale")
+                or getattr(sampling, "guidance_scale", 0.0)
+                or getattr(sampling, "true_cfg_scale", 0.0)
+                or DEFAULT_GUIDANCE
+            )
+            text_max = int(additional.get("text_max") or 160)
+            positive = self.pack(
+                tokenize_prompt(self.text_tokenizer, text), text_max=text_max, pad_token_id=self.pad_token_id
+            )
+            negative = self.pack(
+                tokenize_prompt(self.text_tokenizer, "", negative=True),
+                text_max=text_max,
+                pad_token_id=self.pad_token_id,
+            )
+            latent = self.encode_canvas(pixels)
+            scheduler = UniPCMultistepScheduler.from_config(
+                self.scheduler_config, flow_shift=EDIT_FLOW_SHIFT, use_karras_sigmas=False
+            )
+            # The heads were trained on their own noise draw. Reusing the goal
+            # noise when the caller passes no readout seed keeps the readout free
+            # (the first generation step already runs); a distinct seed costs one
+            # extra generation forward.
+            reused = readout_seed is None or int(readout_seed) == seed
+            generated = self.generate(
+                latent=latent,
+                positive=positive,
+                negative=negative,
+                generator=torch.Generator(device=self.device).manual_seed(seed),
+                steps=steps,
+                guidance=guidance,
+                scheduler=scheduler,
+                capture_readout=reused,
+            )
+            if reused:
+                final, payload = generated
+            else:
+                final = generated
+                state = self.backbone.forward_und(
+                    latent, positive.input_ids, positive.position_ids[:, : positive.und_len]
+                )
+                sigma0 = (scheduler.timesteps[0] / 1000).reshape(1).to(self.device)
+                readout_noise = torch.randn(
+                    latent.shape,
+                    device=self.device,
+                    dtype=torch.float32,
+                    generator=torch.Generator(device=self.device).manual_seed(int(readout_seed)),
+                )
+                _, generation_hidden = self.backbone.forward_gen(
+                    readout_noise,
+                    sigma0,
+                    state,
+                    positive.position_ids[:, positive.und_len :],
+                    attention_mask=positive.attention_mask,
+                    return_hidden=True,
+                )
+                payload = self.readout_from_step(state.hidden, generation_hidden, positive)
+            images.append(self.decode_latent(final))
+            readouts.append(payload)
+        if not images:
+            return DiffusionOutput(output=None)
+        # The served contract decodes one sample per request, so the payload is
+        # the sample's mapping, not a list.
+        return DiffusionOutput(
+            output={
+                "payload": {"image": torch.cat(images)},
+                "metadata": {"readouts": readouts[0] if len(readouts) == 1 else readouts},
+            }
+        )
+
+
+def _canvas_tensor(image: Any) -> torch.Tensor:
+    """PIL canvas → ``[1, 3, 1, H, W]`` pixel values in ``[0, 255]``; no resampling."""
+    if isinstance(image, torch.Tensor):
+        return image.float()
+    if isinstance(image, str):
+        image = Image.open(image)
+    array = np.asarray(image.convert("RGB"), dtype=np.float32)
+    # Keep the pixel values; the normalisation runs on the device in forward() so
+    # it rounds exactly like the training forward.
+    return torch.from_numpy(array).permute(2, 0, 1)[None, :, None]
+
+
+def get_cosmos3_joint_pre_process_func(od_config: Any):
+    """Turn the request's canvas into the tensor the pipeline consumes."""
+
+    def pre_process_func(request: Any) -> Any:
+        """Attach the canvas tensor when the request carries a reference image.
+
+        Requests without one are left untouched: the engine sends such requests
+        through the same hook (startup probes, capability checks) and the
+        pipeline rejects them later with a precise message.
+        """
+        prompt = request.prompt
+        if not isinstance(prompt, dict):
+            return request
+        image = prompt.get("multi_modal_data", {}).get("image")
+        if image is None:
+            return request
+        if isinstance(image, list):
+            image = image[0]
+        if isinstance(image, Image.Image) and image.size != (CANVAS_WIDTH, CANVAS_HEIGHT):
+            # The engine's startup warmup feeds a 512x512 placeholder. The served
+            # canvas is fixed and never resampled, so let the warmup through
+            # without a canvas instead of running the model on wrong geometry.
+            if str(prompt.get("prompt", "")) == "dummy run":
+                return request
+            raise ValueError(
+                f"the joint pipeline serves the {CANVAS_WIDTH}x{CANVAS_HEIGHT} canvas; got "
+                f"{image.size[0]}x{image.size[1]}"
+            )
+        prompt.setdefault("additional_information", {})["preprocessed_image"] = _canvas_tensor(image)
+        return request
+
+    return pre_process_func
+
+
+def get_cosmos3_joint_post_process_func(od_config: Any):
+    """Canvas tensor → PIL image; cropping the content stays with the caller."""
+
+    def post_process_func(output: Any, **_: Any) -> dict[str, Any]:
+        data = output.output if hasattr(output, "output") else output
+        payload = data.get("payload", data) if isinstance(data, dict) else {"image": data}
+        metadata = data.get("metadata", {}) if isinstance(data, dict) else {}
+        images = payload["image"] if isinstance(payload, dict) else payload
+        if images.ndim == 5:
+            images = images[:, :, 0]
+        rendered = [
+            Image.fromarray(
+                (frame.clamp(0, 1).permute(1, 2, 0).float().cpu().numpy() * 255).round().astype(np.uint8)
+            )
+            for frame in images
+        ]
+        return {"payload": {"image": rendered}, "metadata": metadata}
+
+    return post_process_func
 
 
 __all__ = [

@@ -76,6 +76,11 @@ _DIFFUSION_MODELS = {
         "pipeline_z_image",
         "ZImagePipeline",
     ),
+    "Cosmos3JointPipeline": (
+        "cosmos3_joint",
+        "pipeline_cosmos3_joint",
+        "Cosmos3JointPipeline",
+    ),
     "OvisImagePipeline": (
         "ovis_image",
         "pipeline_ovis_image",
@@ -703,6 +708,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "QwenImage21Pipeline": "get_qwen_image_21_post_process_func",
     "GlmImagePipeline": "get_glm_image_post_process_func",
     "ZImagePipeline": "get_post_process_func",
+    "Cosmos3JointPipeline": "get_cosmos3_joint_post_process_func",
     "OvisImagePipeline": "get_ovis_image_post_process_func",
     "MammothModa2DiTPipeline": "get_mammoth_moda2_post_process_func",
     "BooguImagePipeline": "get_boogu_image_post_process_func",
@@ -821,6 +827,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "Cosmos3OmniPipeline": "get_cosmos3_pre_process_func",
     "MammothModa2DiTPipeline": "get_mammoth_moda2_pre_process_func",
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",
+    "Cosmos3JointPipeline": "get_cosmos3_joint_pre_process_func",
 }
 
 
