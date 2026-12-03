@@ -188,7 +188,9 @@ def rotate_half(hidden: torch.Tensor) -> torch.Tensor:
 
 
 def _apply_rope(hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    return hidden * cos.unsqueeze(1) + rotate_half(hidden) * sin.unsqueeze(1)
+    """Rotate ``[B, S, H, D]`` with ``[B, S, D]`` cos/sin; ``[S, H, D]`` works too."""
+    head_axis = 2 if hidden.ndim == 4 else 1
+    return hidden * cos.unsqueeze(head_axis) + rotate_half(hidden) * sin.unsqueeze(head_axis)
 
 
 def _gqa_attention(
@@ -199,17 +201,21 @@ def _gqa_attention(
     causal: bool,
     attn_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Grouped-query SDPA over ``[S, H, D]`` tensors, returned as ``[S, H*D]``.
+    """Grouped-query SDPA over ``[B, S, H, D]`` tensors, returned as ``[B, S, H*D]``.
 
-    ``attn_mask`` follows SDPA: broadcastable to ``[1, 1, S, S_kv]`` with True
+    ``attn_mask`` follows SDPA: broadcastable to ``[B, 1, S, S_kv]`` with True
     marking the keys a query may read. The generation stream uses it to hide the
     right-padded text keys the reference masks out.
     """
-    query, key, value = (tensor.transpose(0, 1).unsqueeze(0) for tensor in (query, key, value))
     out = F.scaled_dot_product_attention(
-        query, key, value, attn_mask=attn_mask, is_causal=causal, enable_gqa=True
+        query.transpose(1, 2),
+        key.transpose(1, 2),
+        value.transpose(1, 2),
+        attn_mask=attn_mask,
+        is_causal=causal,
+        enable_gqa=True,
     )
-    return out.squeeze(0).transpose(0, 1).flatten(-2, -1)
+    return out.transpose(1, 2).flatten(-2, -1)
 
 
 class JointAttention(nn.Module):
@@ -243,7 +249,7 @@ class JointAttention(nn.Module):
     def und(
         self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        length = hidden_states.shape[0]
+        batch, length = hidden_states.shape[:2]
         query, key, value = self.qkv(hidden_states).split(
             [
                 self.num_attention_heads * self.head_dim,
@@ -252,9 +258,9 @@ class JointAttention(nn.Module):
             ],
             dim=-1,
         )
-        query = self.norm_q(query.view(length, self.num_attention_heads, self.head_dim))
-        key = self.norm_k(key.view(length, self.num_key_value_heads, self.head_dim))
-        value = value.view(length, self.num_key_value_heads, self.head_dim)
+        query = self.norm_q(query.view(batch, length, self.num_attention_heads, self.head_dim))
+        key = self.norm_k(key.view(batch, length, self.num_key_value_heads, self.head_dim))
+        value = value.view(batch, length, self.num_key_value_heads, self.head_dim)
         query = _apply_rope(query, cos, sin)
         key = _apply_rope(key, cos, sin)
         return self.to_out(_gqa_attention(query, key, value, causal=True)), key, value
@@ -268,7 +274,7 @@ class JointAttention(nn.Module):
         cached_value: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        length = hidden_states.shape[0]
+        batch, length = hidden_states.shape[:2]
         query, key, value = self.add_qkv(hidden_states).split(
             [
                 self.num_attention_heads * self.head_dim,
@@ -277,16 +283,16 @@ class JointAttention(nn.Module):
             ],
             dim=-1,
         )
-        query = self.norm_added_q(query.view(length, self.num_attention_heads, self.head_dim))
-        key = self.norm_added_k(key.view(length, self.num_key_value_heads, self.head_dim))
-        value = value.view(length, self.num_key_value_heads, self.head_dim)
+        query = self.norm_added_q(query.view(batch, length, self.num_attention_heads, self.head_dim))
+        key = self.norm_added_k(key.view(batch, length, self.num_key_value_heads, self.head_dim))
+        value = value.view(batch, length, self.num_key_value_heads, self.head_dim)
         query = _apply_rope(query, cos, sin)
         key = _apply_rope(key, cos, sin)
         return self.to_add_out(
             _gqa_attention(
                 query,
-                torch.cat([cached_key, key], dim=0),
-                torch.cat([cached_value, value], dim=0),
+                torch.cat([cached_key, key], dim=1),
+                torch.cat([cached_value, value], dim=1),
                 causal=False,
                 attn_mask=attn_mask,
             )
@@ -355,23 +361,23 @@ class Cosmos3JointBackbone(nn.Module):
         self.grid: tuple[int, int] | None = None
 
     def patchify(self, latent: torch.Tensor) -> torch.Tensor:
-        """``[1, C, T, H, W]`` → ``[T*Hp*Wp, C*p*p]`` in the checkpoint's order."""
+        """``[B, C, T, H, W]`` → ``[B, T*Hp*Wp, C*p*p]`` in the checkpoint's order."""
         patch = self.config.latent_patch_size
-        latent = latent.squeeze(0)
-        channels, time, height, width = latent.shape
+        batch, channels, time, height, width = latent.shape
         if height % patch or width % patch:
             raise ValueError(f"latent {height}x{width} is not a multiple of the patch size {patch}")
-        reshaped = latent.reshape(channels, time, height // patch, patch, width // patch, patch)
-        return torch.einsum("cthpwq->thwpqc", reshaped).reshape(-1, patch * patch * channels)
+        reshaped = latent.reshape(batch, channels, time, height // patch, patch, width // patch, patch)
+        return torch.einsum("bcthpwq->bthwpqc", reshaped).reshape(batch, -1, patch * patch * channels)
 
     def unpatchify(self, patches: torch.Tensor, *, grid: tuple[int, int], time: int = 1) -> torch.Tensor:
-        """``[T*Hp*Wp, C*p*p]`` → ``[1, C, T, H, W]``."""
+        """``[B, T*Hp*Wp, C*p*p]`` → ``[B, C, T, H, W]``."""
         patch = self.config.latent_patch_size
         channels = self.config.latent_channel
         height, width = grid
-        reshaped = patches.reshape(time, height, width, patch, patch, channels)
-        latent = torch.einsum("thwpqc->cthpwq", reshaped)
-        return latent.reshape(1, channels, time, height * patch, width * patch)
+        batch = patches.shape[0]
+        reshaped = patches.reshape(batch, time, height, width, patch, patch, channels)
+        latent = torch.einsum("bthwpqc->bcthpwq", reshaped)
+        return latent.reshape(batch, channels, time, height * patch, width * patch)
 
     def forward_und(
         self,
@@ -384,16 +390,17 @@ class Cosmos3JointBackbone(nn.Module):
         latent = source_latent.to(dtype)
         vision = self.proj_in(self.patchify(latent)).to(dtype)
         text = self.embed_tokens(input_ids)
-        vision_tokens = vision.shape[0]
-        if position_ids.shape[-1] != vision_tokens + text.shape[0]:
+        vision_tokens = vision.shape[1]
+        if position_ids.shape[-1] != vision_tokens + text.shape[1]:
             raise ValueError(
                 f"position ids cover {position_ids.shape[-1]} tokens but the pack has "
-                f"{vision_tokens} vision + {text.shape[0]} text"
+                f"{vision_tokens} vision + {text.shape[1]} text"
             )
         patch = self.config.latent_patch_size
         self.grid = (latent.shape[-2] // patch, latent.shape[-1] // patch)
-        hidden_states = torch.cat([vision, text], dim=0)
-        cos, sin = self.rotary(position_ids.to(hidden_states.device), dtype=dtype)
+        hidden_states = torch.cat([vision, text], dim=1)
+        # ``rotary`` reads the triple as ``[3, B, N]``; the pack carries ``[B, 3, N]``.
+        cos, sin = self.rotary(position_ids.to(hidden_states.device).transpose(0, 1), dtype=dtype)
         caches: list[tuple[torch.Tensor, torch.Tensor]] = []
         for layer in self.layers:
             hidden_states, key, value = layer.forward_und(hidden_states, cos, sin)
@@ -418,23 +425,26 @@ class Cosmos3JointBackbone(nn.Module):
         if self.grid is None:
             raise RuntimeError("forward_gen needs a preceding forward_und for the patch grid")
         dtype = next(self.parameters()).dtype
+        batch = noisy_latent.shape[0]
         noisy = self.proj_in(self.patchify(noisy_latent.to(dtype))).to(dtype)
-        timesteps = torch.as_tensor(sigma, device=noisy.device).reshape(1) * 1000 * self.config.timestep_scale
-        noise_level = self.time_embedder(timesteps.expand(noisy.shape[0])).to(dtype)
-        noisy = noisy + noise_level
-        hidden_states = torch.cat([state.vision, noisy], dim=0)
-        if position_ids.shape[-1] != hidden_states.shape[0]:
+        timesteps = torch.as_tensor(sigma, device=noisy.device).reshape(-1) * 1000 * self.config.timestep_scale
+        if timesteps.numel() == 1:
+            timesteps = timesteps.expand(batch)
+        noise_level = self.time_embedder(timesteps).to(dtype)
+        noisy = noisy + noise_level[:, None, :]
+        hidden_states = torch.cat([state.vision, noisy], dim=1)
+        if position_ids.shape[-1] != hidden_states.shape[1]:
             raise ValueError(
                 f"generation position ids cover {position_ids.shape[-1]} tokens but the stream has "
-                f"{hidden_states.shape[0]}"
+                f"{hidden_states.shape[1]}"
             )
-        cos, sin = self.rotary(position_ids.to(hidden_states.device), dtype=dtype)
+        cos, sin = self.rotary(position_ids.to(hidden_states.device).transpose(0, 1), dtype=dtype)
         for layer, (cached_key, cached_value) in zip(self.layers, state.caches):
             hidden_states = layer.forward_gen(
                 hidden_states, cos, sin, cached_key, cached_value, attention_mask
             )
         final_hidden = self.norm_moe_gen(hidden_states)
-        predicted = self.proj_out(final_hidden[state.vision.shape[0] :])
+        predicted = self.proj_out(final_hidden[:, state.vision.shape[1] :])
         velocity = self.unpatchify(predicted, grid=self.grid)
         if return_hidden:
             return velocity, final_hidden

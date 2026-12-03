@@ -66,8 +66,8 @@ def test_patchify_packs_channels_innermost() -> None:
     module = Cosmos3JointBackbone(TINY_CONFIG)
     latent = torch.arange(4 * 4, dtype=torch.float32).reshape(1, 4, 1, 2, 2)
     patches = module.patchify(latent)
-    assert patches.shape == (1, 4 * 2 * 2)
-    assert torch.equal(patches[0], torch.tensor([0.0, 4.0, 8.0, 12.0, 1.0, 5.0, 9.0, 13.0,
+    assert patches.shape == (1, 1, 4 * 2 * 2)
+    assert torch.equal(patches[0, 0], torch.tensor([0.0, 4.0, 8.0, 12.0, 1.0, 5.0, 9.0, 13.0,
                                                  2.0, 6.0, 10.0, 14.0, 3.0, 7.0, 11.0, 15.0]))
 
 
@@ -82,14 +82,14 @@ def test_forward_und_returns_caches() -> None:
     module = _tiny_model()
     latent = torch.randn(1, TINY_CONFIG.latent_channel, 1, 4, 4)
     input_ids = torch.zeros(5, dtype=torch.long)
-    position_ids = torch.zeros(3, 4 + 5, dtype=torch.long)
+    position_ids = torch.zeros(1, 3, 4 + 5, dtype=torch.long)
     with torch.no_grad():
-        state = module.forward_und(latent, input_ids, position_ids)
-    assert state.hidden.shape == (4 + 5, TINY_CONFIG.hidden_size)
-    assert state.vision.shape == (4, TINY_CONFIG.hidden_size)
+        state = module.forward_und(latent, input_ids.unsqueeze(0), position_ids)
+    assert state.hidden.shape == (1, 4 + 5, TINY_CONFIG.hidden_size)
+    assert state.vision.shape == (1, 4, TINY_CONFIG.hidden_size)
     assert len(state.caches) == TINY_CONFIG.num_hidden_layers
     key, value = state.caches[0]
-    assert key.shape == (4 + 5, TINY_CONFIG.num_key_value_heads, TINY_CONFIG.head_dim)
+    assert key.shape == (1, 4 + 5, TINY_CONFIG.num_key_value_heads, TINY_CONFIG.head_dim)
     assert value.shape == key.shape
 
 
@@ -97,10 +97,10 @@ def test_forward_gen_returns_latent_velocity() -> None:
     module = _tiny_model()
     latent = torch.randn(1, TINY_CONFIG.latent_channel, 1, 4, 4)
     input_ids = torch.zeros(5, dtype=torch.long)
-    position_ids = torch.zeros(3, 4 + 5, dtype=torch.long)
-    gen_positions = torch.zeros(3, 4 + 4, dtype=torch.long)
+    position_ids = torch.zeros(1, 3, 4 + 5, dtype=torch.long)
+    gen_positions = torch.zeros(1, 3, 4 + 4, dtype=torch.long)
     with torch.no_grad():
-        state = module.forward_und(latent, input_ids, position_ids)
+        state = module.forward_und(latent, input_ids.unsqueeze(0), position_ids)
         velocity = module.forward_gen(latent, 0.5, state, gen_positions)
     assert velocity.shape == latent.shape
     assert torch.isfinite(velocity).all()
@@ -109,35 +109,35 @@ def test_forward_gen_returns_latent_velocity() -> None:
 def test_forward_gen_rejects_wrong_gen_positions() -> None:
     module = _tiny_model()
     latent = torch.randn(1, TINY_CONFIG.latent_channel, 1, 4, 4)
-    position_ids = torch.zeros(3, 9, dtype=torch.long)
+    position_ids = torch.zeros(1, 3, 9, dtype=torch.long)
     with torch.no_grad():
-        state = module.forward_und(latent, torch.zeros(5, dtype=torch.long), position_ids)
+        state = module.forward_und(latent, torch.zeros(1, 5, dtype=torch.long), position_ids)
         with pytest.raises(ValueError):
-            module.forward_gen(latent, 0.5, state, torch.zeros(3, 3, dtype=torch.long))
+            module.forward_gen(latent, 0.5, state, torch.zeros(1, 3, 3, dtype=torch.long))
 
 
 def test_attention_mask_hides_padded_keys() -> None:
     """A masked key must not contribute, exactly like the reference pad mask."""
     generator = torch.Generator().manual_seed(0)
-    query = torch.randn(3, 2, 8, generator=generator)
-    key = torch.randn(6, 2, 8, generator=generator)
-    value = torch.randn(6, 2, 8, generator=generator)
+    query = torch.randn(1, 3, 2, 8, generator=generator)
+    key = torch.randn(1, 6, 2, 8, generator=generator)
+    value = torch.randn(1, 6, 2, 8, generator=generator)
     mask = torch.ones(1, 1, 1, 6, dtype=torch.bool)
     mask[..., 3:] = False
     masked = _gqa_attention(query, key, value, causal=False, attn_mask=mask)
-    cropped = _gqa_attention(query, key[:3], value[:3], causal=False)
+    cropped = _gqa_attention(query, key[:, :3], value[:, :3], causal=False)
     assert torch.allclose(masked, cropped, atol=1e-6)
 
 
 def test_forward_gen_accepts_padding_mask() -> None:
     module = _tiny_model()
     latent = torch.randn(1, TINY_CONFIG.latent_channel, 1, 4, 4)
-    position_ids = torch.zeros(3, 9, dtype=torch.long)
-    gen_positions = torch.zeros(3, 8, dtype=torch.long)
+    position_ids = torch.zeros(1, 3, 9, dtype=torch.long)
+    gen_positions = torch.zeros(1, 3, 8, dtype=torch.long)
     mask = torch.ones(1, 1, 1, 17, dtype=torch.bool)
     mask[..., 5:7] = False
     with torch.no_grad():
-        state = module.forward_und(latent, torch.zeros(5, dtype=torch.long), position_ids)
+        state = module.forward_und(latent, torch.zeros(1, 5, dtype=torch.long), position_ids)
         velocity = module.forward_gen(latent, 0.5, state, gen_positions, attention_mask=mask)
     assert velocity.shape == latent.shape
     assert torch.isfinite(velocity).all()

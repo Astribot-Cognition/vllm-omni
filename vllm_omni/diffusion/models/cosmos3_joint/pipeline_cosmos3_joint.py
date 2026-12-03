@@ -14,6 +14,7 @@ runs one edit at the native 640x384 canvas.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from transformers import AutoTokenizer
 from vllm_omni.diffusion.models.cosmos3_joint.backbone import (
     Cosmos3JointBackbone,
     JointBackboneConfig,
+    UndState,
     is_joint_key,
     load_joint_weights,
 )
@@ -100,7 +102,7 @@ def read_export_state(model_path: str | Path, predicate) -> dict[str, torch.Tens
 class Cosmos3JointPipeline(nn.Module):
     """Goal-image edit, readout and latent output for a joint checkpoint export."""
 
-    supports_request_batch = False
+    supports_request_batch = True
     support_image_input = True
     _dit_modules = ["backbone"]
     _vae_modules = ["vae"]
@@ -174,6 +176,29 @@ class Cosmos3JointPipeline(nn.Module):
             device=self.device,
         )
 
+    def readout_from_step(
+        self,
+        und_hidden: torch.Tensor,
+        gen_hidden: torch.Tensor,
+        positive: EditPack,
+        attention_mask: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        """Decode one sample's box/waypoint payload from its first conditional step."""
+        if attention_mask is None:
+            attention_mask = positive.attention_mask
+        with torch.autocast(self.device.type, dtype=torch.bfloat16):
+            boxes, waypoints = decode_readouts(
+                self.readout_config,
+                self.readout.box_head,
+                self.readout.waypoint_head,
+                und_hidden=und_hidden,
+                gen_hidden=gen_hidden,
+                vision_grid=(self.backbone.grid[0], self.backbone.grid[1]),
+                text_len=positive.und_len - positive.vision_tokens,
+                padding_mask=None if attention_mask is None else ~attention_mask.reshape(1, -1).bool(),
+            )
+        return readout_payload(self.readout_config, boxes, waypoints)
+
     # -- core -------------------------------------------------------------------
     @torch.no_grad()
     def generate(
@@ -188,174 +213,246 @@ class Cosmos3JointPipeline(nn.Module):
         scheduler: Any,
         capture_readout: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
-        """Run the CFG loop and return the denoised latent.
+        """Run one single-sample CFG loop; offline callers use this entry point."""
+        seed = int(generator.initial_seed())
+        final, payloads = self.generate_batch(
+            latent=latent,
+            positive=positive,
+            negative=negative,
+            seeds=[seed],
+            readout_seeds=[None],
+            steps=steps,
+            guidance=torch.tensor([guidance], device=self.device, dtype=torch.float32).reshape(1, 1, 1, 1, 1),
+            scheduler=scheduler,
+        )
+        if capture_readout:
+            return final, payloads[0]
+        return final
 
-        With ``capture_readout`` the first conditional step also hands back the
-        readout payload: the heads decode the understanding hidden and the first
-        generation hidden, which the loop already computes.
+    def generate_batch(
+        self,
+        *,
+        latent: torch.Tensor,
+        positive: EditPack,
+        negative: EditPack,
+        seeds: list[int],
+        readout_seeds: list[int | None],
+        steps: int,
+        guidance: torch.Tensor,
+        scheduler: Any,
+    ) -> tuple[torch.Tensor, list[dict[str, Any]]]:
+        """Denoise ``[B, ...]`` latents with per-request noise and decode the heads.
+
+        Each sample draws its own noise from its request seed, the CFG weight is
+        per request, and the readout pass repeats the first sigma with the
+        readout seed so the heads see their own draw.
         """
-        positive_state = self.backbone.forward_und(latent, positive.input_ids, positive.position_ids[:, : positive.und_len])
-        negative_state = self.backbone.forward_und(latent, negative.input_ids, negative.position_ids[:, : negative.und_len])
-        positive_gen = positive.position_ids[:, positive.und_len :]
-        negative_gen = negative.position_ids[:, negative.und_len :]
-        sample = torch.randn(latent.shape, device=self.device, dtype=torch.float32, generator=generator)
+        positive_state = self.backbone.forward_und(
+            latent, positive.input_ids, positive.position_ids[:, :, : positive.und_len]
+        )
+        negative_state = self.backbone.forward_und(
+            latent, negative.input_ids, negative.position_ids[:, :, : negative.und_len]
+        )
+        positive_gen = positive.position_ids[:, :, positive.und_len :]
+        negative_gen = negative.position_ids[:, :, negative.und_len :]
+        sample = torch.cat(
+            [
+                torch.randn(
+                    (1, *latent.shape[1:]),
+                    device=self.device,
+                    dtype=torch.float32,
+                    generator=torch.Generator(device=self.device).manual_seed(seed),
+                )
+                for seed in seeds
+            ],
+            dim=0,
+        )
         sigmas = np.linspace(1 - 1 / scheduler.config.num_train_timesteps, 0.0, steps + 1)[:-1]
         scheduler.set_timesteps(steps, device=self.device, sigmas=sigmas)
-        readout: dict[str, Any] | None = None
-        for step, timestep in enumerate(scheduler.timesteps):
+        for timestep in scheduler.timesteps:
             sigma = (timestep / 1000).reshape(1)
-            want_hidden = capture_readout and step == 0
-            conditional, generation_hidden = self.backbone.forward_gen(
-                sample,
-                sigma,
-                positive_state,
-                positive_gen,
-                attention_mask=positive.attention_mask,
-                return_hidden=want_hidden,
-            ) if want_hidden else (
-                self.backbone.forward_gen(
-                    sample,
-                    sigma,
-                    positive_state,
-                    positive_gen,
-                    attention_mask=positive.attention_mask,
-                ),
-                None,
+            conditional = self.backbone.forward_gen(
+                sample, sigma, positive_state, positive_gen, attention_mask=positive.attention_mask
             )
-            if want_hidden:
-                readout = self.readout_from_step(positive_state.hidden, generation_hidden, positive)
             unconditional = self.backbone.forward_gen(
-                sample,
-                sigma,
-                negative_state,
-                negative_gen,
-                attention_mask=negative.attention_mask,
+                sample, sigma, negative_state, negative_gen, attention_mask=negative.attention_mask
             )
             velocity = unconditional.float() + guidance * (conditional.float() - unconditional.float())
             sample = scheduler.step(velocity, timestep, sample, return_dict=False)[0]
-        if capture_readout:
-            return sample, readout or {}
-        return sample
+        payloads = self._readouts_for_batch(
+            latent=latent,
+            positive=positive,
+            positive_state=positive_state,
+            positive_gen=positive_gen,
+            seeds=seeds,
+            readout_seeds=readout_seeds,
+            sigma0=(scheduler.timesteps[0] / 1000).reshape(1),
+        )
+        return sample, payloads
 
-    @torch.no_grad()
-    def readout_from_step(
+    def _readouts_for_batch(
         self,
-        und_hidden: torch.Tensor,
-        gen_hidden: torch.Tensor,
+        *,
+        latent: torch.Tensor,
         positive: EditPack,
-    ) -> dict[str, Any]:
-        """Decode the box/waypoint payload from the first conditional step."""
-        with torch.autocast(self.device.type, dtype=torch.bfloat16):
-            boxes, waypoints = decode_readouts(
-                self.readout_config,
-                self.readout.box_head,
-                self.readout.waypoint_head,
-                und_hidden=und_hidden,
-                gen_hidden=gen_hidden,
-                vision_grid=(self.backbone.grid[0], self.backbone.grid[1]),
-                text_len=positive.und_len - positive.vision_tokens,
-                padding_mask=None
-                if positive.attention_mask is None
-                else ~positive.attention_mask.reshape(1, -1).bool(),
+        positive_state: UndState,
+        positive_gen: torch.Tensor,
+        seeds: list[int],
+        readout_seeds: list[int | None],
+        sigma0: torch.Tensor,
+    ) -> list[dict[str, Any]]:
+        noise = torch.cat(
+            [
+                torch.randn(
+                    (1, *latent.shape[1:]),
+                    device=self.device,
+                    dtype=torch.float32,
+                    generator=torch.Generator(device=self.device).manual_seed(
+                        seed if readout_seed is None else int(readout_seed)
+                    ),
+                )
+                for seed, readout_seed in zip(seeds, readout_seeds, strict=True)
+            ],
+            dim=0,
+        )
+        _, generation_hidden = self.backbone.forward_gen(
+            noise,
+            sigma0,
+            positive_state,
+            positive_gen,
+            attention_mask=positive.attention_mask,
+            return_hidden=True,
+        )
+        payloads: list[dict[str, Any]] = []
+        for index in range(latent.shape[0]):
+            mask = None if positive.attention_mask is None else positive.attention_mask[index : index + 1]
+            payloads.append(
+                self.readout_from_step(
+                    positive_state.hidden[index : index + 1], generation_hidden[index : index + 1], positive, mask
+                )
             )
-        return readout_payload(self.readout_config, boxes, waypoints)
+        return payloads
 
-
-    # -- serving ----------------------------------------------------------------
     @torch.no_grad()
     def forward(self, req: Any) -> Any:
-        """Run one request batch; every prompt must carry the served canvas."""
+        """Run the scheduled request batch as one forward.
+
+        Every request is an edit with the same canvas, sequence layout and step
+        count, so the batch is a plain stack: one VAE encode, one understanding
+        pass per branch, one sampling loop and one decode. A batch whose
+        requests disagree on the step count falls back to one batch per request.
+        """
         from vllm_omni.diffusion.data import DiffusionOutput
 
-        images = []
-        readouts = []
+        items = []
         for prompt, sampling in zip(req.prompts, req.sampling_params_list, strict=False):
             additional = prompt.get("additional_information") or {}
             canvas = additional.get("preprocessed_image")
             if canvas is None:
-                # The engine's startup warmup and its capability probes run the
-                # pipeline without an image; there is nothing to denoise.
+                # The engine's startup warmup and capability probes carry no image.
                 continue
             if tuple(canvas.shape[-2:]) != (CANVAS_HEIGHT, CANVAS_WIDTH):
                 raise ValueError(
                     f"the joint pipeline serves the {CANVAS_WIDTH}x{CANVAS_HEIGHT} canvas; got "
                     f"{int(canvas.shape[-1])}x{int(canvas.shape[-2])}"
                 )
-            pixels = canvas.to(self.device) / 127.5 - 1
-            text = str(prompt.get("prompt", ""))
-            seed = int(getattr(sampling, "seed", 0) or 0)
-            steps = int(getattr(sampling, "num_inference_steps", 0) or DEFAULT_STEPS)
-            extra = getattr(sampling, "extra_args", None) or {}
-            readout_seed = extra.get("readout_seed")
-            guidance = float(
-                extra.get("guidance_scale")
-                or getattr(sampling, "guidance_scale", 0.0)
-                or getattr(sampling, "true_cfg_scale", 0.0)
-                or DEFAULT_GUIDANCE
-            )
-            text_max = int(additional.get("text_max") or 160)
-            positive = self.pack(
-                tokenize_prompt(self.text_tokenizer, text), text_max=text_max, pad_token_id=self.pad_token_id
-            )
-            negative = self.pack(
-                tokenize_prompt(self.text_tokenizer, "", negative=True),
-                text_max=text_max,
-                pad_token_id=self.pad_token_id,
-            )
-            latent = self.encode_canvas(pixels)
-            scheduler = UniPCMultistepScheduler.from_config(
-                self.scheduler_config, flow_shift=EDIT_FLOW_SHIFT, use_karras_sigmas=False
-            )
-            # The heads were trained on their own noise draw. Reusing the goal
-            # noise when the caller passes no readout seed keeps the readout free
-            # (the first generation step already runs); a distinct seed costs one
-            # extra generation forward.
-            reused = readout_seed is None or int(readout_seed) == seed
-            generated = self.generate(
-                latent=latent,
-                positive=positive,
-                negative=negative,
-                generator=torch.Generator(device=self.device).manual_seed(seed),
-                steps=steps,
-                guidance=guidance,
-                scheduler=scheduler,
-                capture_readout=reused,
-            )
-            if reused:
-                final, payload = generated
-            else:
-                final = generated
-                state = self.backbone.forward_und(
-                    latent, positive.input_ids, positive.position_ids[:, : positive.und_len]
-                )
-                sigma0 = (scheduler.timesteps[0] / 1000).reshape(1).to(self.device)
-                readout_noise = torch.randn(
-                    latent.shape,
-                    device=self.device,
-                    dtype=torch.float32,
-                    generator=torch.Generator(device=self.device).manual_seed(int(readout_seed)),
-                )
-                _, generation_hidden = self.backbone.forward_gen(
-                    readout_noise,
-                    sigma0,
-                    state,
-                    positive.position_ids[:, positive.und_len :],
-                    attention_mask=positive.attention_mask,
-                    return_hidden=True,
-                )
-                payload = self.readout_from_step(state.hidden, generation_hidden, positive)
-            images.append(self.decode_latent(final))
-            readouts.append(payload)
-        if not images:
+            items.append((prompt, sampling, canvas))
+        if not items:
             return DiffusionOutput(output=None)
-        # The served contract decodes one sample per request, so the payload is
-        # the sample's mapping, not a list.
-        return DiffusionOutput(
-            output={
-                "payload": {"image": torch.cat(images)},
-                "metadata": {"readouts": readouts[0] if len(readouts) == 1 else readouts},
-            }
+
+        step_counts = {int(getattr(sampling, "num_inference_steps", 0) or DEFAULT_STEPS) for _, sampling, _ in items}
+        if len(step_counts) > 1:
+            outputs = [self._run_batch([item])[0] for item in items]
+            return outputs
+
+        outputs = self._run_batch(items)
+        return outputs[0] if len(outputs) == 1 else outputs
+
+    def _run_batch(self, items: list[tuple[Any, Any, torch.Tensor]]) -> list[Any]:
+        from vllm_omni.diffusion.data import DiffusionOutput
+
+        batch = len(items)
+        pixels = torch.cat([canvas.to(self.device) for _, _, canvas in items], dim=0) / 127.5 - 1
+        latents = self.encode_canvas(pixels)
+
+        positive_packs, negative_packs = [], []
+        seeds, readout_seeds, guidances = [], [], []
+        for prompt, sampling, _ in items:
+            text = str(prompt.get("prompt", ""))
+            text_max = int((prompt.get("additional_information") or {}).get("text_max") or 160)
+            positive_packs.append(
+                self.pack(tokenize_prompt(self.text_tokenizer, text), text_max=text_max, pad_token_id=self.pad_token_id)
+            )
+            negative_packs.append(
+                self.pack(
+                    tokenize_prompt(self.text_tokenizer, "", negative=True),
+                    text_max=text_max,
+                    pad_token_id=self.pad_token_id,
+                )
+            )
+            extra = getattr(sampling, "extra_args", None) or {}
+            seeds.append(int(getattr(sampling, "seed", 0) or 0))
+            readout_seeds.append(extra.get("readout_seed"))
+            guidances.append(
+                float(
+                    extra.get("guidance_scale")
+                    or getattr(sampling, "guidance_scale", 0.0)
+                    or getattr(sampling, "true_cfg_scale", 0.0)
+                    or DEFAULT_GUIDANCE
+                )
+            )
+
+        positive = _stack_packs(positive_packs)
+        negative = _stack_packs(negative_packs)
+        guidance = torch.tensor(guidances, device=self.device, dtype=torch.float32).reshape(batch, 1, 1, 1, 1)
+        steps = int(getattr(items[0][1], "num_inference_steps", 0) or DEFAULT_STEPS)
+        logger.info("joint batch: %d request(s) in one forward, steps=%d", batch, steps)
+        scheduler = UniPCMultistepScheduler.from_config(
+            self.scheduler_config, flow_shift=EDIT_FLOW_SHIFT, use_karras_sigmas=False
         )
+        final, payloads = self.generate_batch(
+            latent=latents,
+            positive=positive,
+            negative=negative,
+            seeds=seeds,
+            readout_seeds=readout_seeds,
+            steps=steps,
+            guidance=guidance,
+            scheduler=scheduler,
+        )
+        images = self.decode_latent(final)
+        return [
+            DiffusionOutput(output={"payload": {"image": images[index : index + 1]}, "metadata": {"readouts": payloads[index]}})
+            for index in range(batch)
+        ]
+
+def _stack_packs(packs: list[EditPack]) -> EditPack:
+    """Stack per-request packs into one batched pack.
+
+    Every request packs to the same canvas and ``text_max``, so the four blocks
+    line up and the batch is a plain stack along a new leading dimension.
+    """
+    first = packs[0]
+    for pack in packs[1:]:
+        if (pack.und_len, pack.sequence_length, pack.vision_tokens) != (
+            first.und_len,
+            first.sequence_length,
+            first.vision_tokens,
+        ):
+            raise ValueError("joint request batch mixes pack layouts")
+    mask = None
+    if first.attention_mask is not None:
+        mask = torch.cat([pack.attention_mask for pack in packs], dim=0)
+    return EditPack(
+        input_ids=torch.stack([pack.input_ids for pack in packs]),
+        position_ids=torch.stack([pack.position_ids for pack in packs]),
+        attention_mask=mask,
+        text_indexes=first.text_indexes,
+        und_len=first.und_len,
+        sequence_length=first.sequence_length,
+        vision_tokens=first.vision_tokens,
+        real_text_length=first.real_text_length,
+    )
 
 
 def _canvas_tensor(image: Any) -> torch.Tensor:
@@ -424,6 +521,8 @@ def get_cosmos3_joint_post_process_func(od_config: Any):
 
     return post_process_func
 
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "CANVAS_HEIGHT",
