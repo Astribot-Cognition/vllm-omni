@@ -211,6 +211,9 @@ class ImageData(BaseModel):
     b64_json: str | None = Field(default=None, description="Base64-encoded PNG image")
     url: str | None = Field(default=None, description="Image URL (not implemented)")
     revised_prompt: str | None = Field(default=None, description="Revised prompt (OpenAI compatibility, always null)")
+    readouts: dict[str, Any] | None = Field(
+        default=None, description="Model-specific spatial readouts (boxes and waypoints)"
+    )
 
 
 class ImageGenerationResponse(BaseModel):
