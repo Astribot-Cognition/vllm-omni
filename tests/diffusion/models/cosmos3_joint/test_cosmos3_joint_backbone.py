@@ -11,6 +11,7 @@ from vllm_omni.diffusion.models.cosmos3_joint.backbone import (
     Cosmos3JointBackbone,
     JointBackboneConfig,
     JointRotaryEmbedding,
+    _fuse_projection_weights,
     _gqa_attention,
 )
 
@@ -140,3 +141,23 @@ def test_forward_gen_accepts_padding_mask() -> None:
         velocity = module.forward_gen(latent, 0.5, state, gen_positions, attention_mask=mask)
     assert velocity.shape == latent.shape
     assert torch.isfinite(velocity).all()
+
+
+def test_fusion_concatenates_q_k_v_in_order() -> None:
+    state = {
+        "layers.0.self_attn.to_q.weight": torch.full((4, 2), 1.0),
+        "layers.0.self_attn.to_k.weight": torch.full((2, 2), 2.0),
+        "layers.0.self_attn.to_v.weight": torch.full((2, 2), 3.0),
+    }
+    fused = _fuse_projection_weights(state)
+    assert set(fused) == {"layers.0.self_attn.qkv.weight"}
+    assert torch.equal(fused["layers.0.self_attn.qkv.weight"][:, 0], torch.tensor([1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]))
+
+
+def test_fusion_rejects_a_partial_projection_set() -> None:
+    state = {
+        "layers.0.self_attn.to_q.weight": torch.zeros(4, 2),
+        "layers.0.self_attn.to_k.weight": torch.zeros(2, 2),
+    }
+    with pytest.raises(ValueError, match="missing"):
+        _fuse_projection_weights(state)

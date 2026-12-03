@@ -227,26 +227,34 @@ class JointAttention(nn.Module):
         self.num_attention_heads = heads
         self.num_key_value_heads = kv_heads
         self.head_dim = head_dim
-        self.to_q = nn.Linear(hidden_size, heads * head_dim, bias=False)
-        self.to_k = nn.Linear(hidden_size, kv_heads * head_dim, bias=False)
-        self.to_v = nn.Linear(hidden_size, kv_heads * head_dim, bias=False)
+        # Q, K and V share one matmul: one [hidden, q+k+v] GEMM beats three
+        # narrow ones. ``load_joint_weights`` concatenates the checkpoint's
+        # separate projections into these parameters.
+        self.qkv = nn.Linear(hidden_size, (heads + 2 * kv_heads) * head_dim, bias=False)
         self.to_out = nn.Linear(heads * head_dim, hidden_size, bias=False)
         self.norm_q = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
         self.norm_k = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
-        self.add_q_proj = nn.Linear(hidden_size, heads * head_dim, bias=False)
-        self.add_k_proj = nn.Linear(hidden_size, kv_heads * head_dim, bias=False)
-        self.add_v_proj = nn.Linear(hidden_size, kv_heads * head_dim, bias=False)
+        self.add_qkv = nn.Linear(hidden_size, (heads + 2 * kv_heads) * head_dim, bias=False)
         self.to_add_out = nn.Linear(heads * head_dim, hidden_size, bias=False)
         self.norm_added_q = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
         self.norm_added_k = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
+
 
     def und(
         self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         length = hidden_states.shape[0]
-        query = self.norm_q(self.to_q(hidden_states).view(length, self.num_attention_heads, self.head_dim))
-        key = self.norm_k(self.to_k(hidden_states).view(length, self.num_key_value_heads, self.head_dim))
-        value = self.to_v(hidden_states).view(length, self.num_key_value_heads, self.head_dim)
+        query, key, value = self.qkv(hidden_states).split(
+            [
+                self.num_attention_heads * self.head_dim,
+                self.num_key_value_heads * self.head_dim,
+                self.num_key_value_heads * self.head_dim,
+            ],
+            dim=-1,
+        )
+        query = self.norm_q(query.view(length, self.num_attention_heads, self.head_dim))
+        key = self.norm_k(key.view(length, self.num_key_value_heads, self.head_dim))
+        value = value.view(length, self.num_key_value_heads, self.head_dim)
         query = _apply_rope(query, cos, sin)
         key = _apply_rope(key, cos, sin)
         return self.to_out(_gqa_attention(query, key, value, causal=True)), key, value
@@ -261,9 +269,17 @@ class JointAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         length = hidden_states.shape[0]
-        query = self.norm_added_q(self.add_q_proj(hidden_states).view(length, self.num_attention_heads, self.head_dim))
-        key = self.norm_added_k(self.add_k_proj(hidden_states).view(length, self.num_key_value_heads, self.head_dim))
-        value = self.add_v_proj(hidden_states).view(length, self.num_key_value_heads, self.head_dim)
+        query, key, value = self.add_qkv(hidden_states).split(
+            [
+                self.num_attention_heads * self.head_dim,
+                self.num_key_value_heads * self.head_dim,
+                self.num_key_value_heads * self.head_dim,
+            ],
+            dim=-1,
+        )
+        query = self.norm_added_q(query.view(length, self.num_attention_heads, self.head_dim))
+        key = self.norm_added_k(key.view(length, self.num_key_value_heads, self.head_dim))
+        value = value.view(length, self.num_key_value_heads, self.head_dim)
         query = _apply_rope(query, cos, sin)
         key = _apply_rope(key, cos, sin)
         return self.to_add_out(
@@ -433,6 +449,41 @@ def is_joint_key(name: str) -> bool:
     return not name.startswith(SKIPPED_PREFIXES)
 
 
+_FUSED_PROJECTIONS = (
+    ("self_attn.to_q.weight", "self_attn.to_k.weight", "self_attn.to_v.weight", "self_attn.qkv.weight"),
+    (
+        "self_attn.add_q_proj.weight",
+        "self_attn.add_k_proj.weight",
+        "self_attn.add_v_proj.weight",
+        "self_attn.add_qkv.weight",
+    ),
+)
+
+
+def _fuse_projection_weights(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Concatenate each layer's separate Q/K/V projections into one parameter.
+
+    The checkpoint stores them apart; the module keeps one ``[q+k+v, hidden]``
+    matrix so the forward runs a single matmul. A layer that carries only some
+    of the three projections is an error: the fused parameter would keep its
+    initial values for the missing part, which the loader cannot detect later.
+    """
+    fused = dict(state)
+    for q_suffix, k_suffix, v_suffix, target_suffix in _FUSED_PROJECTIONS:
+        prefixes = {name[: -len(q_suffix)] for name in state if name.endswith(q_suffix)}
+        for prefix in prefixes:
+            names = [f"{prefix}{suffix}" for suffix in (q_suffix, k_suffix, v_suffix)]
+            missing = [name for name in names if name not in state]
+            if missing:
+                raise ValueError(f"incomplete Q/K/V projections for {prefix}: missing {missing}")
+            if f"{prefix}{target_suffix}" in state:
+                raise ValueError(f"{prefix}{target_suffix} is already fused; the state carries both layouts")
+            fused[f"{prefix}{target_suffix}"] = torch.cat([state[name] for name in names], dim=0).contiguous()
+            for name in names:
+                fused.pop(name, None)
+    return fused
+
+
 def load_joint_weights(
     model: Cosmos3JointBackbone,
     state: dict[str, torch.Tensor],
@@ -465,6 +516,7 @@ def load_joint_weights(
             wanted[name] = tensor.to(dtype)
         else:
             skipped.append(name)
+    wanted = _fuse_projection_weights(wanted)
     incompatible = model.load_state_dict(wanted, strict=False)
     if incompatible.missing_keys:
         raise ValueError(f"joint backbone is missing weights: {sorted(incompatible.missing_keys)[:6]}")
