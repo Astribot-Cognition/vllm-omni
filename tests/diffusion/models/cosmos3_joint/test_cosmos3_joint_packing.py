@@ -43,7 +43,7 @@ def test_edit_pack_layout_and_mask() -> None:
     assert pack.sequence_length == VISION + 10 + 2 * VISION
     assert pack.position_ids.shape == (3, pack.sequence_length)
     assert pack.input_ids.shape == (10,)
-    assert int(pack.input_ids[num := 5]) == 0
+    assert int(pack.input_ids[5]) == 0
     assert pack.attention_mask is not None
     assert int((~pack.attention_mask).sum()) == 10 - 3
     assert bool(pack.attention_mask[..., VISION : VISION + 3].all())

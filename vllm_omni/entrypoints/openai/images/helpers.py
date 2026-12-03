@@ -26,7 +26,7 @@ import json
 from collections.abc import Mapping
 from http import HTTPStatus
 from numbers import Integral
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import numpy as np
@@ -198,7 +198,7 @@ def _generated_size_str(images: list[Any], fallback: str | None) -> str | None:
 
 
 async def _load_input_images(
-    inputs: list[str],
+    inputs: str | list[str | UploadFile],
     *,
     normalize_rgb: bool = True,
 ) -> list[Image.Image]:
@@ -235,7 +235,8 @@ async def _load_input_images(
         # 3. UploadFile
         elif hasattr(inp, "file"):
             try:
-                img_data = await inp.read()
+                upload = cast(UploadFile, inp)
+                img_data = await upload.read()
                 img = open_image(io.BytesIO(img_data))
                 images.append(img)
             except Exception as e:

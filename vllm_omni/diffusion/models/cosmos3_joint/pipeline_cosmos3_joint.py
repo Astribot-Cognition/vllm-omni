@@ -20,10 +20,10 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch import nn
 from diffusers import UniPCMultistepScheduler
 from PIL import Image
 from safetensors import safe_open
+from torch import nn
 from transformers import AutoTokenizer
 
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin, _get_cfg_world_size_or_one
@@ -36,7 +36,6 @@ from vllm_omni.diffusion.models.cosmos3_joint.backbone import (
     load_joint_weights,
 )
 from vllm_omni.diffusion.models.cosmos3_joint.packing import EditPack, edit_pack, fit_tokens
-from vllm_omni.diffusion.models.cosmos3_joint.vae import JointWanVAE
 from vllm_omni.diffusion.models.cosmos3_joint.readout import (
     ReadoutConfig,
     ReadoutHeads,
@@ -44,6 +43,7 @@ from vllm_omni.diffusion.models.cosmos3_joint.readout import (
     load_readout_component,
     readout_payload,
 )
+from vllm_omni.diffusion.models.cosmos3_joint.vae import JointWanVAE
 
 # The served canvas. Its content region, the resize and the final crop belong to
 # the caller: the client builds this canvas and crops the reply back to the
@@ -82,7 +82,10 @@ def tokenize_prompt(
     encoding = text_tokenizer.apply_chat_template(
         conversations, tokenize=True, add_generation_prompt=True, add_vision_id=False, return_dict=True
     )
-    return list(encoding.input_ids) + [text_tokenizer.eos_token_id, text_tokenizer.convert_tokens_to_ids("<|vision_start|>")]
+    return list(encoding.input_ids) + [
+        text_tokenizer.eos_token_id,
+        text_tokenizer.convert_tokens_to_ids("<|vision_start|>"),
+    ]
 
 
 def read_export_state(model_path: str | Path, predicate) -> dict[str, torch.Tensor]:
@@ -316,10 +319,20 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
             velocity = self.predict_noise_maybe_with_cfg(
                 do_true_cfg,
                 scale,
-                {"noisy_latent": sample, "sigma": sigma, "state": positive_state,
-                 "position_ids": positive_gen, "attention_mask": positive.attention_mask},
-                {"noisy_latent": sample, "sigma": sigma, "state": negative_state,
-                 "position_ids": negative_gen, "attention_mask": negative.attention_mask},
+                {
+                    "noisy_latent": sample,
+                    "sigma": sigma,
+                    "state": positive_state,
+                    "position_ids": positive_gen,
+                    "attention_mask": positive.attention_mask,
+                },
+                {
+                    "noisy_latent": sample,
+                    "sigma": sigma,
+                    "state": negative_state,
+                    "position_ids": negative_gen,
+                    "attention_mask": negative.attention_mask,
+                },
                 cfg_normalize=False,
             )
             sample = scheduler.step(velocity, timestep, sample, return_dict=False)[0]
@@ -479,9 +492,12 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
         )
         images = self.decode_latent(final)
         return [
-            DiffusionOutput(output={"payload": {"image": images[index : index + 1]}, "metadata": {"readouts": payloads[index]}})
+            DiffusionOutput(
+                output={"payload": {"image": images[index : index + 1]}, "metadata": {"readouts": payloads[index]}}
+            )
             for index in range(batch)
         ]
+
 
 def _stack_packs(packs: list[EditPack]) -> EditPack:
     """Stack per-request packs into one batched pack.
@@ -569,9 +585,7 @@ def get_cosmos3_joint_post_process_func(od_config: Any):
         if images.ndim == 5:
             images = images[:, :, 0]
         rendered = [
-            Image.fromarray(
-                (frame.clamp(0, 1).permute(1, 2, 0).float().cpu().numpy() * 255).round().astype(np.uint8)
-            )
+            Image.fromarray((frame.clamp(0, 1).permute(1, 2, 0).float().cpu().numpy() * 255).round().astype(np.uint8))
             for frame in images
         ]
         return {"payload": {"image": rendered}, "metadata": metadata}

@@ -256,9 +256,7 @@ def readout_payload(config: ReadoutConfig, boxes: torch.Tensor, waypoints: torch
             entry["score"] = round(float(scores[index]), 6)
         payload["boxes"][slot] = entry
     for index, slot in enumerate(WAYPOINT_SLOTS[: waypoints.shape[0]]):
-        payload["waypoints"][slot] = [
-            [round(float(value), 6) for value in point] for point in waypoints[index].cpu()
-        ]
+        payload["waypoints"][slot] = [[round(float(value), 6) for value in point] for point in waypoints[index].cpu()]
     return payload
 
 

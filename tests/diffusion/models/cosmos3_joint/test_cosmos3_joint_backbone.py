@@ -47,7 +47,9 @@ def test_rotary_frequencies_stay_fp32() -> None:
     module = Cosmos3JointBackbone(TINY_CONFIG).to(torch.bfloat16)
     frequencies = module.rotary.inv_freq
     assert frequencies.dtype is torch.float32
-    expected = 1.0 / (TINY_CONFIG.rope_theta ** (torch.arange(0, TINY_CONFIG.head_dim, 2).float() / TINY_CONFIG.head_dim))
+    expected = 1.0 / (
+        TINY_CONFIG.rope_theta ** (torch.arange(0, TINY_CONFIG.head_dim, 2).float() / TINY_CONFIG.head_dim)
+    )
     assert torch.equal(frequencies, expected.to(torch.float32))
 
 
@@ -67,8 +69,10 @@ def test_patchify_packs_channels_innermost() -> None:
     latent = torch.arange(4 * 4, dtype=torch.float32).reshape(1, 4, 1, 2, 2)
     patches = module.patchify(latent)
     assert patches.shape == (1, 1, 4 * 2 * 2)
-    assert torch.equal(patches[0, 0], torch.tensor([0.0, 4.0, 8.0, 12.0, 1.0, 5.0, 9.0, 13.0,
-                                                 2.0, 6.0, 10.0, 14.0, 3.0, 7.0, 11.0, 15.0]))
+    assert torch.equal(
+        patches[0, 0],
+        torch.tensor([0.0, 4.0, 8.0, 12.0, 1.0, 5.0, 9.0, 13.0, 2.0, 6.0, 10.0, 14.0, 3.0, 7.0, 11.0, 15.0]),
+    )
 
 
 def test_patchify_unpatchify_round_trip() -> None:
@@ -151,7 +155,9 @@ def test_fusion_concatenates_q_k_v_in_order() -> None:
     }
     fused = _fuse_projection_weights(state)
     assert set(fused) == {"layers.0.self_attn.qkv.weight"}
-    assert torch.equal(fused["layers.0.self_attn.qkv.weight"][:, 0], torch.tensor([1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]))
+    assert torch.equal(
+        fused["layers.0.self_attn.qkv.weight"][:, 0], torch.tensor([1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0])
+    )
 
 
 def test_fusion_rejects_a_partial_projection_set() -> None:

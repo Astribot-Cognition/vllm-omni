@@ -245,7 +245,6 @@ class JointAttention(nn.Module):
         self.norm_added_q = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
         self.norm_added_k = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
 
-
     def und(
         self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -440,9 +439,7 @@ class Cosmos3JointBackbone(nn.Module):
             )
         cos, sin = self.rotary(position_ids.to(hidden_states.device).transpose(0, 1), dtype=dtype)
         for layer, (cached_key, cached_value) in zip(self.layers, state.caches):
-            hidden_states = layer.forward_gen(
-                hidden_states, cos, sin, cached_key, cached_value, attention_mask
-            )
+            hidden_states = layer.forward_gen(hidden_states, cos, sin, cached_key, cached_value, attention_mask)
         final_hidden = self.norm_moe_gen(hidden_states)
         predicted = self.proj_out(final_hidden[:, state.vision.shape[1] :])
         velocity = self.unpatchify(predicted, grid=self.grid)

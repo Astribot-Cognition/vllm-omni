@@ -88,7 +88,6 @@ class JointWanVAE(nn.Module):
     @torch.no_grad()
     def decode(self, latent: torch.Tensor) -> torch.Tensor:
         """fp32 latent → ``[1, 3, H, W]`` pixels in ``[0, 1]`` (first frame only)."""
-        dtype = next(self.vae.parameters()).dtype
         denormalised = self._prepare(latent.float())
         with torch.autocast(device_type=denormalised.device.type, enabled=False):
             pixels = self.vae.decode(denormalised, return_dict=False)[0]

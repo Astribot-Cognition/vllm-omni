@@ -42,9 +42,8 @@ def vision_mrope_ids(
     """
     grid_t, grid_h, grid_w = grid
     positions = grid_h * grid_w
-    time_index = (
-        torch.arange(grid_t, dtype=torch.long).view(-1, 1).expand(-1, positions).flatten()
-        + int(temporal_offset)
+    time_index = torch.arange(grid_t, dtype=torch.long).view(-1, 1).expand(-1, positions).flatten() + int(
+        temporal_offset
     )
     height_index = torch.arange(grid_h, dtype=torch.long).view(1, -1, 1).expand(grid_t, -1, grid_w).flatten()
     width_index = torch.arange(grid_w, dtype=torch.long).view(1, 1, -1).expand(grid_t, grid_h, -1).flatten()

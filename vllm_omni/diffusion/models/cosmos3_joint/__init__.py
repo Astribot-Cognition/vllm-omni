@@ -4,8 +4,8 @@
 
 from .backbone import (
     Cosmos3JointBackbone,
-    JointBackboneConfig,
     JointAttention,
+    JointBackboneConfig,
     JointLayer,
     UndState,
     is_joint_key,
