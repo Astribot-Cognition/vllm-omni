@@ -36,6 +36,10 @@ from vllm_omni.diffusion.models.cosmos3_joint.backbone import (
     is_joint_key,
     load_joint_weights,
 )
+from vllm_omni.diffusion.models.cosmos3_joint.fp8 import (
+    quantize_joint_fp8,
+    set_joint_high_precision,
+)
 from vllm_omni.diffusion.models.cosmos3_joint.packing import EditPack, edit_pack, fit_tokens
 from vllm_omni.diffusion.models.cosmos3_joint.readout import (
     ReadoutConfig,
@@ -45,6 +49,8 @@ from vllm_omni.diffusion.models.cosmos3_joint.readout import (
     readout_payload,
 )
 from vllm_omni.diffusion.models.cosmos3_joint.vae import JointWanVAE
+from vllm_omni.quantization import build_quant_config
+from vllm_omni.quantization.cosmos3_joint_fp8_config import Cosmos3JointFp8Config
 
 # The served canvas. Its content region, the resize and the final crop belong to
 # the caller: the client builds this canvas and crops the reply back to the
@@ -134,6 +140,19 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
         self.backbone = Cosmos3JointBackbone(self.config)
         load_joint_weights(self.backbone, read_export_state(self.model_path, is_joint_key), dtype=torch.bfloat16)
         self.backbone.to(self.device)
+        quant_config = build_quant_config(getattr(od_config, "quantization_config", None))
+        if quant_config is not None and not isinstance(quant_config, Cosmos3JointFp8Config):
+            raise ValueError("Cosmos3 joint requires quantization_config method='cosmos3_joint_fp8'")
+        self._joint_fp8 = quant_config
+        self._joint_fp8_modules = 0
+        if self._joint_fp8 is not None:
+            self._joint_fp8_modules = quantize_joint_fp8(self.backbone, scope=self._joint_fp8.groups)
+            logger.info(
+                "joint FP8 enabled: %d modules, scope=%s, activation_scheme=%s",
+                self._joint_fp8_modules,
+                self._joint_fp8.scope,
+                self._joint_fp8.activation_scheme,
+            )
         self.readout: ReadoutHeads
         self.readout_config: ReadoutConfig
         self.readout, self.readout_config = load_readout_component(
@@ -244,9 +263,10 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
     def predict_noise(self, **kwargs: Any) -> torch.Tensor:
         """One CFG branch's velocity prediction; the mixin supplies the branch kwargs."""
         if "state" not in kwargs:
-            raise TypeError(
-                "Cosmos3 joint predict_noise requires the understanding state; the CFG mixin supplies it"
-            )
+            raise TypeError("Cosmos3 joint predict_noise requires the understanding state; the CFG mixin supplies it")
+        high_precision = bool(kwargs.pop("high_precision", False))
+        if self._joint_fp8_modules:
+            set_joint_high_precision(self.backbone, high_precision)
         if self._denoise_graph_runner is None:
             return self._predict_noise_eager(**kwargs)
         # A graph's keyword arguments may hold tensors, containers and
@@ -257,10 +277,14 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
             state_hidden=state.hidden,
             state_vision=state.vision,
             state_caches=state.caches,
+            high_precision=high_precision,
             **kwargs,
         )
 
-    def _predict_noise_graph(self, *, state_hidden, state_vision, state_caches, **kwargs: Any) -> torch.Tensor:
+    def _predict_noise_graph(
+        self, *, state_hidden, state_vision, state_caches, high_precision: bool = False, **kwargs: Any
+    ) -> torch.Tensor:
+        del high_precision
         return self.backbone.forward_gen(
             state=UndState(hidden=state_hidden, vision=state_vision, caches=state_caches), **kwargs
         )
@@ -344,8 +368,17 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
         )
         sigmas = np.linspace(1 - 1 / scheduler.config.num_train_timesteps, 0.0, steps + 1)[:-1]
         scheduler.set_timesteps(steps, device=self.device, sigmas=sigmas)
-        for timestep in scheduler.timesteps:
+        for step_index, timestep in enumerate(scheduler.timesteps):
             sigma = (timestep / 1000).reshape(1)
+            first_steps = 1 if steps <= 10 else 3
+            last_steps = 1 if steps <= 10 else 3
+            if self._joint_fp8 is not None:
+                if self._joint_fp8.first_steps is not None:
+                    first_steps = self._joint_fp8.first_steps
+                if self._joint_fp8.last_steps is not None:
+                    last_steps = self._joint_fp8.last_steps
+            high_precision = step_index < first_steps or step_index >= steps - last_steps
+            precision_kwargs = {"high_precision": high_precision} if self._joint_fp8_modules else {}
             velocity = self.predict_noise_maybe_with_cfg(
                 do_true_cfg,
                 scale,
@@ -355,6 +388,7 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
                     "state": positive_state,
                     "position_ids": positive_gen,
                     "attention_mask": positive.attention_mask,
+                    **precision_kwargs,
                 },
                 {
                     "noisy_latent": sample,
@@ -362,6 +396,7 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
                     "state": negative_state,
                     "position_ids": negative_gen,
                     "attention_mask": negative.attention_mask,
+                    **precision_kwargs,
                 },
                 cfg_normalize=False,
             )
@@ -404,6 +439,8 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
             ],
             dim=0,
         )
+        if self._joint_fp8_modules:
+            set_joint_high_precision(self.backbone, True)
         _, generation_hidden = self.backbone.forward_gen(
             noise,
             sigma0,
