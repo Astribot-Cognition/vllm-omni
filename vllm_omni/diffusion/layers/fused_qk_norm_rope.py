@@ -316,7 +316,7 @@ if HAS_TRITON:
         * ``False`` — half-split pairs ``(d, d + rotary_half)`` sharing
           ``theta_d``. Production traffic still routes half-split inputs
           through ``_rms_norm_rope_kernel``; this mode is test-covered and
-          awaits the maintainers' call before taking over that path.
+          currently reserved for full-rotary 128/128.
 
         The modes differ only in the pair/frequency/selector index
         expressions; the arithmetic lives in ``_norm_rope_tile``, shared
@@ -626,7 +626,7 @@ def fused_qk_norm_rope_available(
         return False
     if interleaved:
         return rotary_dim % 2 == 0 and 2 <= rotary_dim <= head_dim <= _FUSED_MAX_HEAD_DIM
-    return head_dim == _FUSED_HEAD_DIM and rotary_dim == _FUSED_ROTARY_DIM
+    return head_dim == _FUSED_HEAD_DIM and rotary_dim in (_FUSED_ROTARY_DIM, _FUSED_HEAD_DIM)
 
 
 def _fused_cuda_supported(
@@ -642,10 +642,9 @@ def _fused_cuda_supported(
         return fused_qk_norm_rope_available(q.device, q.dtype, head_dim, rotary_dim, interleaved=True)
     if not (HAS_TRITON and current_platform.is_cuda() and q.dtype == torch.bfloat16):
         return False
-    # Half-split traffic keeps the pre-existing per-tensor kernel and its
-    # exact MiniMax-H3 geometry contract (that kernel is untouched by the
-    # interleaved extension).
-    return head_dim == _FUSED_HEAD_DIM and rotary_dim == _FUSED_ROTARY_DIM
+    # Half-split traffic keeps the pre-existing per-tensor kernel. It supports
+    # the MiniMax-H3 128/96 geometry and the full-rotary 128/128 geometry.
+    return head_dim == _FUSED_HEAD_DIM and rotary_dim in (_FUSED_ROTARY_DIM, _FUSED_HEAD_DIM)
 
 
 def _fused_npu_supported(

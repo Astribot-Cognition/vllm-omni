@@ -209,6 +209,22 @@ def _apply_rope(hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> t
     return hidden * cos.unsqueeze(head_axis) + rotate_half(hidden) * sin.unsqueeze(head_axis)
 
 
+def _fused_qk_rope_table(cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor | None:
+    """Pack the mRoPE table once per forward, or return None for the eager path."""
+    from vllm_omni.diffusion.layers.fused_qk_norm_rope import pack_qk_norm_rope_table
+
+    half = cos.shape[-1] // 2
+    # The table is already per-request; flatten batch and sequence before packing.
+    return pack_qk_norm_rope_table(
+        cos[..., :half].reshape(-1, half),
+        sin[..., :half].reshape(-1, half),
+        1,
+        dtype=cos.dtype,
+        activation_dtype=cos.dtype,
+        head_dim=cos.shape[-1],
+    )
+
+
 def _gqa_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -261,8 +277,44 @@ class JointAttention(nn.Module):
         self.norm_added_q = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
         self.norm_added_k = JointRMSNorm(head_dim, eps=config.rms_norm_eps)
 
+    def _qk_norm_rope(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        rope_table: torch.Tensor | None,
+        norm_q: JointRMSNorm,
+        norm_k: JointRMSNorm,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if rope_table is None:
+            query = norm_q(query)
+            key = norm_k(key)
+            return _apply_rope(query, cos, sin), _apply_rope(key, cos, sin)
+        from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qk_norm_rope
+
+        batch, length, _, head_dim = query.shape
+        query = query.reshape(batch * length, -1, head_dim)
+        key = key.reshape(batch * length, -1, head_dim)
+        query, key = fused_qk_norm_rope(
+            query,
+            key,
+            norm_q.weight,
+            norm_k.weight,
+            rope_table,
+            norm_q.eps,
+            head_dim=head_dim,
+            rotary_dim=head_dim,
+            interleaved=False,
+        )
+        return query.view(batch, length, -1, head_dim), key.view(batch, length, -1, head_dim)
+
     def und(
-        self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        rope_table: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         batch, length = hidden_states.shape[:2]
         query, key, value = self.qkv(hidden_states).split(
@@ -273,11 +325,10 @@ class JointAttention(nn.Module):
             ],
             dim=-1,
         )
-        query = self.norm_q(query.view(batch, length, self.num_attention_heads, self.head_dim))
-        key = self.norm_k(key.view(batch, length, self.num_key_value_heads, self.head_dim))
+        query = query.view(batch, length, self.num_attention_heads, self.head_dim)
+        key = key.view(batch, length, self.num_key_value_heads, self.head_dim)
         value = value.view(batch, length, self.num_key_value_heads, self.head_dim)
-        query = _apply_rope(query, cos, sin)
-        key = _apply_rope(key, cos, sin)
+        query, key = self._qk_norm_rope(query, key, cos, sin, rope_table, self.norm_q, self.norm_k)
         return self.to_out(_gqa_attention(query, key, value, causal=True)), key, value
 
     def gen(
@@ -288,6 +339,7 @@ class JointAttention(nn.Module):
         cached_key: torch.Tensor,
         cached_value: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        rope_table: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch, length = hidden_states.shape[:2]
         query, key, value = self.add_qkv(hidden_states).split(
@@ -298,11 +350,10 @@ class JointAttention(nn.Module):
             ],
             dim=-1,
         )
-        query = self.norm_added_q(query.view(batch, length, self.num_attention_heads, self.head_dim))
-        key = self.norm_added_k(key.view(batch, length, self.num_key_value_heads, self.head_dim))
+        query = query.view(batch, length, self.num_attention_heads, self.head_dim)
+        key = key.view(batch, length, self.num_key_value_heads, self.head_dim)
         value = value.view(batch, length, self.num_key_value_heads, self.head_dim)
-        query = _apply_rope(query, cos, sin)
-        key = _apply_rope(key, cos, sin)
+        query, key = self._qk_norm_rope(query, key, cos, sin, rope_table, self.norm_added_q, self.norm_added_k)
         return self.to_add_out(
             _gqa_attention(
                 query,
@@ -328,9 +379,13 @@ class JointLayer(nn.Module):
         self.mlp_moe_gen = JointMLP(config.hidden_size, config.intermediate_size)
 
     def forward_und(
-        self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        rope_table: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        attention, key, value = self.self_attn.und(self.input_layernorm(hidden_states), cos, sin)
+        attention, key, value = self.self_attn.und(self.input_layernorm(hidden_states), cos, sin, rope_table)
         hidden_states = hidden_states + attention
         return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states)), key, value
 
@@ -342,9 +397,16 @@ class JointLayer(nn.Module):
         cached_key: torch.Tensor,
         cached_value: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        rope_table: torch.Tensor | None = None,
     ) -> torch.Tensor:
         attention = self.self_attn.gen(
-            self.input_layernorm_moe_gen(hidden_states), cos, sin, cached_key, cached_value, attn_mask
+            self.input_layernorm_moe_gen(hidden_states),
+            cos,
+            sin,
+            cached_key,
+            cached_value,
+            attn_mask,
+            rope_table,
         )
         hidden_states = hidden_states + attention
         return hidden_states + self.mlp_moe_gen(self.post_attention_layernorm_moe_gen(hidden_states))
@@ -416,9 +478,10 @@ class Cosmos3JointBackbone(nn.Module):
         hidden_states = torch.cat([vision, text], dim=1)
         # ``rotary`` reads the triple as ``[3, B, N]``; the pack carries ``[B, 3, N]``.
         cos, sin = self.rotary(position_ids.to(hidden_states.device).transpose(0, 1), dtype=dtype)
+        rope_table = _fused_qk_rope_table(cos, sin)
         caches: list[tuple[torch.Tensor, torch.Tensor]] = []
         for layer in self.layers:
-            hidden_states, key, value = layer.forward_und(hidden_states, cos, sin)
+            hidden_states, key, value = layer.forward_und(hidden_states, cos, sin, rope_table)
             caches.append((key, value))
         return UndState(hidden=self.norm(hidden_states), vision=vision, caches=caches)
 
@@ -454,8 +517,11 @@ class Cosmos3JointBackbone(nn.Module):
                 f"{hidden_states.shape[1]}"
             )
         cos, sin = self.rotary(position_ids.to(hidden_states.device).transpose(0, 1), dtype=dtype)
+        rope_table = _fused_qk_rope_table(cos, sin)
         for layer, (cached_key, cached_value) in zip(self.layers, state.caches):
-            hidden_states = layer.forward_gen(hidden_states, cos, sin, cached_key, cached_value, attention_mask)
+            hidden_states = layer.forward_gen(
+                hidden_states, cos, sin, cached_key, cached_value, attention_mask, rope_table
+            )
         final_hidden = self.norm_moe_gen(hidden_states)
         predicted = self.proj_out(final_hidden[:, state.vision.shape[1] :])
         velocity = self.unpatchify(predicted, grid=self.grid)

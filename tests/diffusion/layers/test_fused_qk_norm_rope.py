@@ -554,3 +554,31 @@ def test_fused_joint_qkv_norm_rope_large_storage_offsets(large_stream):
     for value in actual:
         assert value.shape == (1, 5, 1, 128)
         torch.testing.assert_close(value, torch.ones_like(value), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
+def test_fused_qk_norm_rope_half_split_full_rotary_128():
+    """Public half-split op covers full-rotary 128/128 (Cosmos3)."""
+    from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
+        _eager_qk_norm_rope,
+        fused_qk_norm_rope,
+        fused_qk_norm_rope_available,
+    )
+
+    torch.manual_seed(19)
+    seq_len = 257
+    q = torch.randn(seq_len, 14, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(seq_len, 3, 128, device="cuda", dtype=torch.bfloat16)
+    q_weight = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+    k_weight = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+    freqs = torch.randn(seq_len, 64, device="cuda", dtype=torch.float32)
+    rope_table = torch.cat((torch.cos(freqs), torch.sin(freqs)), dim=-1).to(torch.bfloat16)
+
+    assert fused_qk_norm_rope_available(q.device, q.dtype, 128, 128, interleaved=False)
+    expected_q, expected_k = _eager_qk_norm_rope(
+        q, k, q_weight, k_weight, rope_table, _EPS, 128, 128, interleaved=False
+    )
+    actual_q, actual_k = fused_qk_norm_rope(q, k, q_weight, k_weight, rope_table, _EPS, interleaved=False)
+    torch.testing.assert_close(actual_q, expected_q, atol=0.0625, rtol=0.02)
+    torch.testing.assert_close(actual_k, expected_k, atol=0.0625, rtol=0.02)
