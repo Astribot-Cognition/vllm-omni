@@ -38,6 +38,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm_omni.diffusion.layers.custom_op import CustomOp
+
 
 @dataclass(frozen=True)
 class JointBackboneConfig:
@@ -84,15 +86,28 @@ class JointBackboneConfig:
         return self.latent_channel * self.latent_patch_size**2
 
 
-class JointRMSNorm(nn.Module):
-    """RMSNorm that normalises in fp32 and scales in the weight's dtype."""
+class JointRMSNorm(CustomOp):
+    """RMSNorm with a vLLM fused CUDA path and a PyTorch reference path."""
 
     def __init__(self, dim: int, eps: float):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward_cuda(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # CustomOp dispatches by platform, not tensor device; keep CPU tests on
+        # the native reference instead of calling the CUDA kernel.
+        if not hidden_states.is_cuda:
+            return self.forward_native(hidden_states)
+        from vllm import _custom_ops as ops
+
+        dimension = hidden_states.shape[-1]
+        flat = hidden_states.reshape(-1, dimension)
+        output = torch.empty_like(flat)
+        ops.rms_norm(output, flat, self.weight.data, self.eps)
+        return output.view_as(hidden_states)
+
+    def forward_native(self, hidden_states: torch.Tensor) -> torch.Tensor:
         variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
         if self.weight.dtype in (torch.float16, torch.bfloat16):
