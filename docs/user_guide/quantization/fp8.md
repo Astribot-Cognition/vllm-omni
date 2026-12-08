@@ -176,10 +176,36 @@ FlashInfer.
 | FLUX.2-klein | `black-forest-labs/FLUX.2-klein-4B` | Yes | Yes | All layers | None | |
 | HunyuanImage-3.0 | `tencent/HunyuanImage-3.0`, `tencent/HunyuanImage-3.0-Instruct` | Yes | Yes | All layers; use the Hunyuan deploy config for multi-stage runs | None | |
 | HunyuanVideo-1.5 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v`, `720p_t2v`, `480p_i2v` | Yes | Yes | All layers | None | |
-| Cosmos3 | `nvidia/Cosmos3-Nano`, `nvidia/Cosmos3-Super` | Yes | Not validated | All layers | None | |
+| Cosmos3 | `nvidia/Cosmos3-Nano`, `nvidia/Cosmos3-Super` | Yes | Not validated | Use `method=cosmos3_joint_fp8`; the default `gen_mlp` scope quantizes the generation MLP and keeps the first and last step in BF16 | None | |
 | MiniMax-H3 | `MiniMaxAI/MiniMax-H3` (`FL2VA` / `Ref2VA`) | Yes | Not validated | `quantization="fp8"` quantizes eligible DiT and text-encoder linears; mixed-precision input/output heads stay FP32 | None | ✅︎ |
 | MiniMax-H3-Image | `MiniMaxAI/MiniMax-H3-Image` (`t2i` / `edit`) | Yes | Not validated | DiT linears only; fused PDD heads stay FP32 and the text encoder stays BF16. On 4× RTX PRO 6000 (USP 4) median latency drops 16–20%; edits stay close to BF16 (~32 dB) while t2i layouts can shift (16–19 dB), so validate output quality before enabling | None | |
 | SenseNova-U1.5 | `sensenova/SenseNova-U1.5-8B-MoT` | Yes | Not validated | UND/GEN language-model linears only | None | |
+
+#### Cosmos3 joint
+
+Cosmos3 joint keeps its backbone as plain `nn.Linear` modules, so it uses the
+`cosmos3_joint_fp8` policy instead of the generic `fp8` method. The policy
+quantizes the generation tower after loading and can leave the first and last
+denoising steps in BF16:
+
+```bash
+vllm serve <model> --omni \
+  --diffusion-quantization-config '{
+    "method": "cosmos3_joint_fp8",
+    "scope": "gen_mlp",
+    "activation_scheme": "dynamic",
+    "first_steps": 1,
+    "last_steps": 1
+  }'
+```
+
+`scope` accepts `gen_mlp`, `gen_attn`, `gen_mlp_attn`, `gen_mlp_und` and
+`all`, and is group-scoped: there is no per-layer `ignored_layers` override.
+Use the narrowest scope that meets the accuracy target. `gen_mlp` with one
+high-precision step at each end is the default and the validated
+quality/performance tradeoff. QK RMSNorm and RoPE, attention softmax, the VAE
+and the readout heads stay in BF16. The generic `fp8` method is not accepted
+for Cosmos3 joint; select `cosmos3_joint_fp8` explicitly.
 
 ### Multi-Stage Omni/TTS Model (Qwen3-Omni, Qwen3-TTS)
 
