@@ -123,12 +123,13 @@ class JointTimestepEmbedding(nn.Module):
         self.linear_1 = nn.Linear(num_channels, hidden_size, bias=True)
         self.linear_2 = nn.Linear(hidden_size, hidden_size, bias=True)
         self.act = nn.SiLU()
+        # A device buffer, so a step never copies pageable host memory into the
+        # graph: that copy synchronizes the stream and forbids capture.
+        exponent = -math.log(self.max_period) * torch.arange(self.half_dim, dtype=torch.float32)
+        self.register_buffer("frequencies", torch.exp(exponent / self.half_dim), persistent=False)
 
     def features(self, timesteps: torch.Tensor) -> torch.Tensor:
-        exponent = -math.log(self.max_period) * torch.arange(self.half_dim, dtype=torch.float32)
-        exponent = exponent / self.half_dim
-        frequencies = torch.exp(exponent).to(timesteps.device)
-        arguments = timesteps.float()[:, None] * frequencies[None, :]
+        arguments = timesteps.float()[:, None] * self.frequencies[None, :]
         embedding = torch.cat([torch.sin(arguments), torch.cos(arguments)], dim=-1)
         return torch.cat([embedding[:, self.half_dim :], embedding[:, : self.half_dim]], dim=-1)
 

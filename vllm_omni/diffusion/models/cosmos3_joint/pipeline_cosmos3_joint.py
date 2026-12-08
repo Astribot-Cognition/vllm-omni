@@ -28,6 +28,7 @@ from transformers import AutoTokenizer
 
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin, _get_cfg_world_size_or_one
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_rank
+from vllm_omni.diffusion.graph import build_denoise_graph_runner, release_denoise_graphs_after_denoise
 from vllm_omni.diffusion.models.cosmos3_joint.backbone import (
     Cosmos3JointBackbone,
     JointBackboneConfig,
@@ -147,6 +148,12 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
             else self.text_tokenizer.eos_token_id
         )
 
+        self._denoise_graph_runner = (
+            build_denoise_graph_runner(od_config, self._predict_noise_graph, "Cosmos3 joint DiT")
+            if od_config is not None
+            else None
+        )
+
     def load_weights(self, weights: Any) -> set[str]:
         """Report the parameter names ``__init__`` already loaded from the export.
 
@@ -236,6 +243,29 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
 
     def predict_noise(self, **kwargs: Any) -> torch.Tensor:
         """One CFG branch's velocity prediction; the mixin supplies the branch kwargs."""
+        if "state" not in kwargs:
+            raise TypeError(
+                "Cosmos3 joint predict_noise requires the understanding state; the CFG mixin supplies it"
+            )
+        if self._denoise_graph_runner is None:
+            return self._predict_noise_eager(**kwargs)
+        # A graph's keyword arguments may hold tensors, containers and
+        # tensor-free dataclasses only, so the understanding state is flattened
+        # into its tensors and rebuilt inside the captured forward.
+        state = kwargs.pop("state")
+        return self._denoise_graph_runner(
+            state_hidden=state.hidden,
+            state_vision=state.vision,
+            state_caches=state.caches,
+            **kwargs,
+        )
+
+    def _predict_noise_graph(self, *, state_hidden, state_vision, state_caches, **kwargs: Any) -> torch.Tensor:
+        return self.backbone.forward_gen(
+            state=UndState(hidden=state_hidden, vision=state_vision, caches=state_caches), **kwargs
+        )
+
+    def _predict_noise_eager(self, **kwargs: Any) -> torch.Tensor:
         return self.backbone.forward_gen(**kwargs)
 
     def combine_cfg_noise(
@@ -491,6 +521,7 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
             scheduler=scheduler,
         )
         images = self.decode_latent(final)
+        release_denoise_graphs_after_denoise(self.od_config, self._denoise_graph_runner)
         return [
             DiffusionOutput(
                 output={"payload": {"image": images[index : index + 1]}, "metadata": {"readouts": payloads[index]}}
