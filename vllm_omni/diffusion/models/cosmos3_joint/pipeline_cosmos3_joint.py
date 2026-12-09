@@ -163,6 +163,12 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
             self.model_path, self.config.hidden_size, device=self.device
         )
         self.vae = JointWanVAE.from_export(self.model_path, device=self.device, dtype=torch.bfloat16)
+        if od_config is not None:
+            self.vae.install_fast_path(
+                level=getattr(od_config, "vae_fast_path", "lossless"),
+                cuda_graph=bool(getattr(od_config, "diffusion_use_graph", False))
+                and not bool(getattr(od_config, "enforce_eager", False)),
+            )
         self.text_tokenizer = AutoTokenizer.from_pretrained(str(self.model_path), subfolder="text_tokenizer")
         self.scheduler_config = json.loads((self.model_path / "scheduler" / "scheduler_config.json").read_text())
         self.pad_token_id = (

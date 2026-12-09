@@ -70,6 +70,28 @@ class JointWanVAE(nn.Module):
         mean = self.latents_mean.float().reshape(1, -1, 1, 1, 1)
         return (noise.float() * std + mean).to(next(self.vae.parameters()).dtype)
 
+    def install_fast_path(self, *, level: str, cuda_graph: bool) -> None:
+        """Install the decoder fast path on the wrapped VAE.
+
+        ``lossless`` performs a bitwise padding probe with a host
+        synchronization, so it is incompatible with CUDA graph capture. A
+        graph profile must use ``channels_last`` or ``off``.
+        """
+        if level == "off":
+            return
+        if level == "lossless" and cuda_graph:
+            raise RuntimeError(
+                "vae_fast_path='lossless' cannot be combined with diffusion_use_graph=True: "
+                "the lossless decoder performs a synchronizing bitwise padding probe, "
+                "which makes CUDA graph capture fail. Use vae_fast_path='channels_last' "
+                "or disable diffusion_use_graph."
+            )
+        if level not in ("lossless", "channels_last"):
+            raise ValueError(f"unsupported vae_fast_path: {level!r}")
+        from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import install_wan_vae_fastpath
+
+        install_wan_vae_fastpath(self.vae, level=level)
+
     @torch.no_grad()
     def encode(self, pixels: torch.Tensor) -> torch.Tensor:
         """``[1, 3, 1, H, W]`` in ``[-1, 1]`` → fp32 latent ``[1, C, 1, H/16, W/16]``."""
