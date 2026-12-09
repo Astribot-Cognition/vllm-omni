@@ -20,7 +20,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from diffusers import UniPCMultistepScheduler
 from PIL import Image
 from safetensors import safe_open
 from torch import nn
@@ -45,6 +44,7 @@ from vllm_omni.diffusion.models.cosmos3_joint.fp8 import (
     set_joint_high_precision,
 )
 from vllm_omni.diffusion.models.cosmos3_joint.packing import EditPack, edit_pack, fit_tokens
+from vllm_omni.diffusion.models.cosmos3_joint.scheduler import Cosmos3UniPCScheduler
 from vllm_omni.diffusion.models.cosmos3_joint.readout import (
     ReadoutConfig,
     ReadoutHeads,
@@ -605,7 +605,7 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
         guidance = torch.tensor(guidances, device=self.device, dtype=torch.float32).reshape(batch, 1, 1, 1, 1)
         steps = int(getattr(items[0][1], "num_inference_steps", 0) or DEFAULT_STEPS)
         logger.info("joint batch: %d request(s) in one forward, steps=%d", batch, steps)
-        scheduler = UniPCMultistepScheduler.from_config(
+        scheduler = Cosmos3UniPCScheduler.from_config(
             self.scheduler_config, flow_shift=EDIT_FLOW_SHIFT, use_karras_sigmas=False
         )
         final, payloads = self.generate_batch(
