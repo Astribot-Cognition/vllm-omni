@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Device-graph replay of diffusion denoise steps.
+"""Device-graph replay of fixed-shape diffusion forwards.
 
 A denoise loop calls the transformer once per step with the same tensor shapes;
 only tensor contents change. Recording one step as a device graph and replaying
 it for the following steps removes the per-kernel launch path, which pays when
 a step is launch-bound (many small kernels per unit of device work) and its
-shapes repeat across steps and requests.
+shapes repeat across steps and requests. VAE encode/decode and the readout
+transformer forward use the same mechanism outside the denoise loop.
 
 Capture and replay are done by the platform's graphed-forward class
 (``current_omni_platform.get_graphed_forward_cls()``: ``GraphedForward`` on
@@ -43,6 +44,7 @@ logger = init_logger(__name__)
 # A new shape (image size, prompt length) costs one capture; two resident
 # graphs cover CFG-free and CFG requests without holding many graph pools.
 DENOISE_GRAPH_MAX_ENTRIES = 2
+FIXED_GRAPH_MAX_ENTRIES = 2
 
 # Every live runner in this process, so state owned outside the pipeline (LoRA
 # adapters) can drop the graphs that froze it.
@@ -178,19 +180,21 @@ def _multi_rank_refusal(group: torch.distributed.ProcessGroup | None) -> str | N
     return None
 
 
-def build_denoise_graph_runner(
+def _build_graph_runner(
     od_config: Any,
     fn: Callable[..., Any],
     name: str,
     *,
     refusal: str | None = None,
+    release: bool = False,
+    capture_agreement: bool = True,
+    max_entries: int = DENOISE_GRAPH_MAX_ENTRIES,
 ) -> GraphedForward | None:
-    """Return a graphed step runner if ``od_config`` opts in and nothing makes a step unsafe to replay.
+    """Build a graph runner, optionally joining the cross-rank capture agreement.
 
-    ``fn`` takes keyword arguments only (tensors, dicts/lists/tuples of them,
-    and primitives) and returns a tensor or a container of tensors. ``refusal``
-    lets the pipeline add its own reason to stay eager. The runner is called as
-    ``runner(**kwargs)`` and returns fresh tensors on every call.
+    ``fn`` takes keyword-only tensors/containers/primitives and returns a tensor
+    or a container of tensors. The caller uses the runner with the same kwargs;
+    each call returns fresh output tensors.
     """
     from vllm_omni.diffusion.distributed.utils import get_local_device
 
@@ -207,13 +211,12 @@ def build_denoise_graph_runner(
         return None
     device = get_local_device()
     graph_cls = current_omni_platform.get_graphed_forward_cls()
-    release = bool(od_config.diffusion_graph_release_after_denoise)
     runner = graph_cls(
         _StepForward(fn),
         device=device,
-        max_entries=DENOISE_GRAPH_MAX_ENTRIES,
+        max_entries=max_entries,
         warmup_iters=1,
-        group=group,
+        group=group if capture_agreement else None,
         name=name,
         capture_context=_cache_emptied_first if release else None,
     )
@@ -227,6 +230,59 @@ def build_denoise_graph_runner(
         return None
     _RUNNERS.add(runner)
     return runner
+
+
+def build_denoise_graph_runner(
+    od_config: Any,
+    fn: Callable[..., Any],
+    name: str,
+    *,
+    refusal: str | None = None,
+) -> GraphedForward | None:
+    """Return a graphed denoise-step runner when the profile opts in.
+
+    ``fn`` takes keyword arguments only (tensors, dicts/lists/tuples of them,
+    and primitives) and returns a tensor or a container of tensors. ``refusal``
+    lets the pipeline add its own reason to stay eager. The runner is called as
+    ``runner(**kwargs)`` and returns fresh tensors on every call.
+    """
+    return _build_graph_runner(
+        od_config,
+        fn,
+        name,
+        refusal=refusal,
+        release=bool(od_config.diffusion_graph_release_after_denoise),
+    )
+
+
+def build_fixed_graph_runner(
+    od_config: Any,
+    fn: Callable[..., Any],
+    name: str,
+    *,
+    capture_agreement: bool = True,
+) -> GraphedForward | None:
+    """Return a replayed runner for a fixed-shape forward outside the denoise loop.
+
+    VAE encode/decode and the readout transformer pass use this helper. They
+    are captured only when ``diffusion_use_graph`` is enabled and the platform
+    supports graph replay; a failed capture falls back to eager execution.
+    Fixed forwards that run on every CFG rank keep the capture agreement, so a
+    failed capture disables the runner on all ranks. The readout runs only on
+    rank 0 and passes ``capture_agreement=False``; it captures rank-locally.
+    Fixed graphs are disabled when ``diffusion_graph_release_after_denoise`` is
+    set, so that option keeps its eager decode-memory contract.
+    """
+    if bool(od_config.diffusion_graph_release_after_denoise):
+        logger.info("%s: fixed graph disabled by diffusion_graph_release_after_denoise", name)
+        return None
+    return _build_graph_runner(
+        od_config,
+        fn,
+        name,
+        capture_agreement=capture_agreement,
+        max_entries=FIXED_GRAPH_MAX_ENTRIES,
+    )
 
 
 def warn_if_denoise_graph_unsupported(od_config: Any, pipeline: Any) -> None:

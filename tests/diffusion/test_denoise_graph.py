@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Denoise-graph policy (``vllm_omni/diffusion/graph.py``) on CPU.
+"""Denoise and fixed-forward graph policy (``vllm_omni/diffusion/graph.py``) on CPU.
 
 The capture/replay machinery itself is ``GraphedForward``'s and is covered by
 ``test_xpu_graph.py``; here a CPU subclass "captures" by running the body and
@@ -26,6 +26,7 @@ from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.graph import (
     DENOISE_GRAPH_MAX_ENTRIES,
     build_denoise_graph_runner,
+    build_fixed_graph_runner,
     invalidate_denoise_graphs,
     release_denoise_graphs_after_denoise,
 )
@@ -81,6 +82,37 @@ def _od_config(**overrides):
 
 def _affine(*, x: torch.Tensor, scale: float = 2.0) -> torch.Tensor:
     return x * scale + 1
+
+
+def test_fixed_runner_disabled_when_release_after_denoise(platform):
+    runner = build_fixed_graph_runner(
+        _od_config(diffusion_graph_release_after_denoise=True),
+        _affine,
+        "fixed",
+    )
+
+    assert runner is None
+
+
+def test_fixed_runner_can_join_capture_agreement(platform, monkeypatch):
+    sentinel = object()
+    monkeypatch.setattr(graph_mod, "_capture_agreement_group", lambda: sentinel)
+
+    runner = build_fixed_graph_runner(_od_config(), _affine, "fixed")
+
+    assert isinstance(runner, _CPUGraphedForward)
+    assert runner.group is sentinel
+
+
+def test_fixed_runner_can_be_rank_local(platform, monkeypatch):
+    sentinel = object()
+    monkeypatch.setattr(graph_mod, "_capture_agreement_group", lambda: sentinel)
+
+    runner = build_fixed_graph_runner(_od_config(), _affine, "fixed", capture_agreement=False)
+
+    assert isinstance(runner, _CPUGraphedForward)
+    assert runner.group is None
+    torch.testing.assert_close(runner(x=torch.ones(2)), torch.full((2,), 3.0))
 
 
 def test_runner_replays_fresh_inputs_into_fresh_outputs(platform):
