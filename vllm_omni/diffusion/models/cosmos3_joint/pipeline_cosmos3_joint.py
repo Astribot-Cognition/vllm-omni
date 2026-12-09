@@ -28,7 +28,11 @@ from transformers import AutoTokenizer
 
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin, _get_cfg_world_size_or_one
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_rank
-from vllm_omni.diffusion.graph import build_denoise_graph_runner, release_denoise_graphs_after_denoise
+from vllm_omni.diffusion.graph import (
+    build_denoise_graph_runner,
+    build_fixed_graph_runner,
+    release_denoise_graphs_after_denoise,
+)
 from vllm_omni.diffusion.models.cosmos3_joint.backbone import (
     Cosmos3JointBackbone,
     JointBackboneConfig,
@@ -172,6 +176,26 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
             if od_config is not None
             else None
         )
+        self._vae_encode_graph_runner = (
+            build_fixed_graph_runner(od_config, self._encode_canvas_graph, "Cosmos3 joint VAE encode")
+            if od_config is not None
+            else None
+        )
+        self._vae_decode_graph_runner = (
+            build_fixed_graph_runner(od_config, self._decode_latent_graph, "Cosmos3 joint VAE decode")
+            if od_config is not None
+            else None
+        )
+        self._readout_graph_runner = (
+            build_fixed_graph_runner(
+                od_config,
+                self._readout_graph_forward,
+                "Cosmos3 joint readout",
+                capture_agreement=False,
+            )
+            if od_config is not None
+            else None
+        )
 
     def load_weights(self, weights: Any) -> set[str]:
         """Report the parameter names ``__init__`` already loaded from the export.
@@ -186,15 +210,25 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
         return set(self.state_dict().keys())
 
     # -- canvas -----------------------------------------------------------------
+    def _encode_canvas_graph(self, *, pixels: torch.Tensor) -> torch.Tensor:
+        return self.vae.encode(pixels)
+
+    def _decode_latent_graph(self, *, latent: torch.Tensor) -> torch.Tensor:
+        return self.vae.decode(latent)
+
     @torch.no_grad()
     def encode_canvas(self, pixels: torch.Tensor) -> torch.Tensor:
         """Canvas pixels in ``[-1, 1]`` → fp32 latent for the sampling loop."""
-        return self.vae.encode(pixels)
+        if self._vae_encode_graph_runner is None:
+            return self.vae.encode(pixels)
+        return self._vae_encode_graph_runner(pixels=pixels)
 
     @torch.no_grad()
     def decode_latent(self, latent: torch.Tensor) -> torch.Tensor:
         """Latent → canvas pixels in ``[0, 1]``; the caller crops the content."""
-        return self.vae.decode(latent)
+        if self._vae_decode_graph_runner is None:
+            return self.vae.decode(latent)
+        return self._vae_decode_graph_runner(latent=latent)
 
     # -- pack -------------------------------------------------------------------
     def pack(self, input_ids: list[int], *, text_max: int | None, pad_token_id: int) -> EditPack:
@@ -414,6 +448,28 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
         )
         return sample, payloads
 
+    def _readout_graph_forward(
+        self,
+        *,
+        noise: torch.Tensor,
+        sigma0: torch.Tensor,
+        state_hidden: torch.Tensor,
+        state_vision: torch.Tensor,
+        state_caches: list[tuple[torch.Tensor, torch.Tensor]],
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        # Graph kwargs must contain tensor leaves; UndState is rebuilt here.
+        _, generation_hidden = self.backbone.forward_gen(
+            noise,
+            sigma0,
+            UndState(hidden=state_hidden, vision=state_vision, caches=state_caches),
+            position_ids,
+            attention_mask=attention_mask,
+            return_hidden=True,
+        )
+        return generation_hidden
+
     def _readouts_for_batch(
         self,
         *,
@@ -441,14 +497,19 @@ class Cosmos3JointPipeline(nn.Module, CFGParallelMixin):
         )
         if self._joint_fp8_modules:
             set_joint_high_precision(self.backbone, True)
-        _, generation_hidden = self.backbone.forward_gen(
-            noise,
-            sigma0,
-            positive_state,
-            positive_gen,
-            attention_mask=positive.attention_mask,
-            return_hidden=True,
-        )
+        readout_kwargs = {
+            "noise": noise,
+            "sigma0": sigma0,
+            "state_hidden": positive_state.hidden,
+            "state_vision": positive_state.vision,
+            "state_caches": positive_state.caches,
+            "position_ids": positive_gen,
+            "attention_mask": positive.attention_mask,
+        }
+        if self._readout_graph_runner is None:
+            generation_hidden = self._readout_graph_forward(**readout_kwargs)
+        else:
+            generation_hidden = self._readout_graph_runner(**readout_kwargs)
         payloads: list[dict[str, Any]] = []
         for index in range(latent.shape[0]):
             mask = None if positive.attention_mask is None else positive.attention_mask[index : index + 1]

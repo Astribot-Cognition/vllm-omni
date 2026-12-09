@@ -1,10 +1,14 @@
-# Denoise Step Graphs
+# Denoise and Fixed-Shape Graphs
 
-`diffusion_use_graph` records one denoise step of the diffusion transformer as a
-device graph and replays it for the later steps. A step is a fixed sequence of
-kernels over fixed buffers, so replay skips the per-kernel launch cost. The
-output stays numerically equivalent to eager: in our checks it was identical or
-within eager's own run-to-run variation.
+`diffusion_use_graph` records a fixed-shape forward as a device graph and
+replays it on later calls. A step is a fixed sequence of kernels over fixed
+buffers, so replay skips the per-kernel launch cost. The output stays
+numerically equivalent to eager: in our checks it was identical or within
+eager's own run-to-run variation.
+
+The Cosmos3-Nano joint pipeline graphs three fixed-shape forwards: the denoise
+step, VAE encode/decode, and the readout transformer. The readout heads
+stay eager because they use Python forward hooks.
 
 It is off by default.
 
@@ -14,7 +18,7 @@ It is off by default.
 | ---------- | --------------------------- |
 | Wan2.1 / Wan2.2 (`Wan22Pipeline`) | `Wan DiT` |
 | Z-Image (`ZImagePipeline`) | `ZImage DiT` |
-| Cosmos3-Nano joint edit (`Cosmos3JointPipeline`) | `Cosmos3 joint DiT` |
+| Cosmos3-Nano joint edit (`Cosmos3JointPipeline`) | `Cosmos3 joint DiT`, `Cosmos3 joint VAE encode`, `Cosmos3 joint VAE decode`, `Cosmos3 joint readout` |
 
 Capture and replay use the platform's graphed-forward class
 (`current_omni_platform.get_graphed_forward_cls()`: CUDA graphs on CUDA, XPU
@@ -76,8 +80,8 @@ value. In these cases the runner is not built, a warning starting with
   `diffusion_offload_config`.
 - Pipeline parallelism.
 - Data parallelism (`data_parallel_size` > 1): replicas serve different
-  requests, so they would capture at different times while every capture is
-  agreed across all ranks.
+  requests, so they would capture at different times while the denoise capture
+  is agreed across all ranks.
 - Intel XPU with the DiT on more than one rank (tensor, sequence or expert
   parallelism): with torch 2.14.0+xpu and oneCCL 2022.1.2, an XPU graph never
   frees the buffers of the collectives it captured, so every recapture leaks
@@ -91,8 +95,11 @@ graphs, and the next step recaptures.
 Graphs are keyed by the shapes of the step's inputs and its non-tensor
 arguments. Each runner keeps at most two captured graphs and evicts the least
 recently used one when a third shape arrives. Each new shape pays one capture on
-its first step. If a capture fails on any rank, every rank turns graphs off for
-that runner and continues eager.
+its first step. A denoise capture failure is agreed across
+all ranks and turns that runner off on every rank. The VAE encode/decode
+runners run on every CFG rank and keep the same agreement. The readout forward
+runs only on rank 0, so its runner captures rank-locally and a failure falls
+back to eager only there.
 
 The prompt length is part of the shape for Z-Image, which trims the prompt
 embeddings to the token count. Workloads with many distinct prompt lengths
@@ -117,9 +124,11 @@ leave headroom. For example, Wan2.2-T2V-A14B with TP4, 480x832, 17 frames peaked
 at 32.6 GB per card with graphs against 31.6 GB without. At 33 frames the graph
 run ran out of memory in VAE decode where the eager run fit.
 
-`diffusion_graph_release_after_denoise` drops the captured graphs at the end of
-each denoise loop and returns their pools before decode, so decode peaks as in
-eager. Every request then pays a capture again, so prefer it only when decode
+`diffusion_graph_release_after_denoise` drops the captured denoise graphs at the
+end of each denoise loop and returns their pools before decode, so decode peaks
+as in eager. It disables the fixed VAE/readout runners, because those graphs
+cannot both stay resident through decode and preserve that memory contract.
+Every request then pays a denoise capture again, so prefer it only when decode
 does not fit otherwise:
 
 ```python
