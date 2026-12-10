@@ -66,6 +66,10 @@ stages:
 - The `channels_last` level changes the order in which cuDNN accumulates
   convolutions, so outputs differ from the reference in the last bits. Use
   `lossless` when bitwise reproducibility against diffusers matters.
+- The Cosmos3-Nano joint graph profiles cannot combine `lossless` with
+  `diffusion_use_graph`: the lossless decoder's bitwise padding probe
+  synchronizes the host and makes graph capture fail. Use `channels_last` or
+  `off` for those profiles.
 - `channels_last` also skips internal decoder bitwise padding checks to reduce
   first-decode peak memory. Lossless decoding retains all of its checks.
 - For a supported causal convolution with one input frame and no history,
