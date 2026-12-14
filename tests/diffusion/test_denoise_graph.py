@@ -286,13 +286,18 @@ def test_multi_rank_xpu_stays_eager(platform, monkeypatch, device_type, multi_ra
 
 
 @pytest.mark.parametrize(
-    ("use_graph", "has_runner", "warns"),
-    [(True, False, True), (True, True, False), (False, False, False)],
+    ("use_graph", "attrs", "warns"),
+    [
+        (True, {}, True),
+        (True, {"_denoise_graph_runner": None}, False),
+        (True, {"_detector_graph": None}, False),
+        (False, {}, False),
+    ],
 )
-def test_warn_if_denoise_graph_unsupported(monkeypatch, use_graph, has_runner, warns):
+def test_warn_if_denoise_graph_unsupported(monkeypatch, use_graph, attrs, warns):
     warnings = []
     monkeypatch.setattr(graph_mod.logger, "warning", lambda *args, **kwargs: warnings.append(args))
-    pipeline = SimpleNamespace(_denoise_graph_runner=None) if has_runner else SimpleNamespace()
+    pipeline = SimpleNamespace(**attrs)
 
     graph_mod.warn_if_denoise_graph_unsupported(SimpleNamespace(diffusion_use_graph=use_graph), pipeline)
 

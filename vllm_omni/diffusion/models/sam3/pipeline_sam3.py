@@ -36,6 +36,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.transformers_utils.config import get_hf_file_to_dict
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.graph import build_fixed_graph_runner
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportImageInput
 from vllm_omni.diffusion.models.sam3.sam3_model import (
@@ -209,6 +210,7 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
                 allow_patterns_overrides=["model.safetensors", "model-*.safetensors", "sam3*.safetensors"],
             )
         ]
+        self._detector_graph = build_fixed_graph_runner(od_config, self._detector_graph_forward, "SAM3 detector")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         tracker_tensors: list[tuple[str, torch.Tensor]] = []
@@ -276,14 +278,104 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
         tensor = TF.normalize(tensor.float(), [m * 255 for m in IMAGE_MEAN], [s * 255 for s in IMAGE_STD])
         return tensor.unsqueeze(0).to(self._dtype)
 
+    def _should_pad_prompt_boxes(self, num_boxes: int) -> bool:
+        """Whether a graph needs the box prompt padded to a fixed length."""
+        return self._detector_graph is not None and num_boxes < MAX_PROMPT_BOXES
+
+    def _pad_prompt_boxes(
+        self, box_tensor: torch.Tensor, label_tensor: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pad a box prompt to MAX_PROMPT_BOXES with neutral boxes and ignored labels."""
+        padding = MAX_PROMPT_BOXES - box_tensor.shape[1]
+        pad_boxes = torch.tensor([[[0.5, 0.5, 0.2, 0.2]]], dtype=box_tensor.dtype, device=box_tensor.device)
+        box_tensor = torch.cat([box_tensor, pad_boxes.expand(1, padding, 4)], dim=1)
+        pad_labels = torch.full((1, padding), -10, dtype=label_tensor.dtype, device=label_tensor.device)
+        label_tensor = torch.cat([label_tensor, pad_labels], dim=1)
+        return box_tensor, label_tensor
+
     def _prompt_boxes(self, boxes: list[list[float]], labels: list[int], width: int, height: int):
         if not boxes:
             return None, None
         tensor = torch.tensor(boxes, dtype=torch.float32, device=self._device)
         tensor = tensor / torch.tensor([width, height, width, height], dtype=torch.float32, device=self._device)
         x0, y0, x1, y1 = tensor.unbind(-1)
-        cxcywh = torch.stack([(x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0], dim=-1)
-        return cxcywh.unsqueeze(0).to(self._dtype), torch.tensor([labels], dtype=torch.long, device=self._device)
+        cxcywh = torch.stack([(x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0], dim=-1).unsqueeze(0)
+        box_tensor = cxcywh.to(self._dtype)
+        label_tensor = torch.tensor([labels], dtype=torch.long, device=self._device)
+        if self._should_pad_prompt_boxes(len(boxes)):
+            box_tensor, label_tensor = self._pad_prompt_boxes(box_tensor, label_tensor)
+        return box_tensor, label_tensor
+
+    def _detector_graph_forward(
+        self,
+        pixel_values: torch.Tensor,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        input_boxes: torch.Tensor | None = None,
+        input_boxes_labels: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Detector forward for graph capture: tensor kwargs in, tensor dict out."""
+        outputs = self.detector(
+            pixel_values=pixel_values,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            input_boxes=input_boxes,
+            input_boxes_labels=input_boxes_labels,
+        )
+        return {
+            "pred_masks": outputs.pred_masks,
+            "pred_boxes": outputs.pred_boxes,
+            "pred_logits": outputs.pred_logits,
+            "presence_logits": outputs.presence_logits,
+        }
+
+    def _detect(
+        self,
+        pixel_values: torch.Tensor,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        input_boxes: torch.Tensor | None,
+        input_boxes_labels: torch.Tensor | None,
+    ) -> dict[str, torch.Tensor]:
+        kwargs = {
+            "pixel_values": pixel_values,
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "input_boxes": input_boxes,
+            "input_boxes_labels": input_boxes_labels,
+        }
+        if self._detector_graph is not None:
+            return self._detector_graph(**kwargs)
+        return self._detector_graph_forward(**kwargs)
+
+    def _precapture_detector_graphs(self) -> None:
+        """Capture the text-only and box-padded prompt shapes during startup warmup."""
+        runner = self._detector_graph
+        if runner is None or not runner.enabled:
+            return
+        pixel_values = torch.zeros((1, 3, self.image_size, self.image_size), dtype=self._dtype, device=self._device)
+        input_ids = torch.ones((1, TEXT_MAX_LENGTH), dtype=torch.long, device=self._device)
+        attention_mask = torch.ones((1, TEXT_MAX_LENGTH), dtype=torch.long, device=self._device)
+        runner(
+            pixel_values=pixel_values,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            input_boxes=None,
+            input_boxes_labels=None,
+            pin=True,
+        )
+        pad_boxes = torch.tensor([[[0.5, 0.5, 0.2, 0.2]]], dtype=self._dtype, device=self._device)
+        boxes = pad_boxes.expand(1, MAX_PROMPT_BOXES, 4).contiguous()
+        labels = torch.full((1, MAX_PROMPT_BOXES), -10, dtype=torch.long, device=self._device)
+        labels[0, 0] = 1
+        runner(
+            pixel_values=pixel_values,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            input_boxes=boxes,
+            input_boxes_labels=labels,
+            pin=True,
+        )
 
     @torch.inference_mode()
     def segment(
@@ -304,19 +396,19 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
             return_tensors="pt",
         )
         input_boxes, input_labels = self._prompt_boxes(boxes, box_labels, width, height)
-        outputs = self.detector(
+        outputs = self._detect(
             pixel_values=self._pixel_values(image),
             input_ids=tokens["input_ids"].to(self._device),
             attention_mask=tokens["attention_mask"].to(self._device),
             input_boxes=input_boxes,
             input_boxes_labels=input_labels,
         )
-        scores = outputs.pred_logits[0].float().sigmoid() * outputs.presence_logits[0].float().sigmoid()
+        scores = outputs["pred_logits"][0].float().sigmoid() * outputs["presence_logits"][0].float().sigmoid()
         keep = scores > score_threshold
         scores = scores[keep]
-        pred_boxes = outputs.pred_boxes[0][keep].float()
+        pred_boxes = outputs["pred_boxes"][0][keep].float()
         pred_boxes = pred_boxes * torch.tensor([width, height, width, height], device=pred_boxes.device)
-        masks = outputs.pred_masks[0][keep].float().sigmoid()
+        masks = outputs["pred_masks"][0][keep].float().sigmoid()
         count = masks.shape[0]
         if count:
             masks = F.interpolate(masks[None], size=(height, width), mode="bilinear", align_corners=False)[0]
@@ -383,6 +475,8 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
 
     @torch.inference_mode()
     def forward(self, req: DiffusionRequestBatch, **kwargs) -> DiffusionOutput:
+        if self._detector_graph is not None and callable(getattr(req, "is_dummy_run", None)) and req.is_dummy_run():
+            self._precapture_detector_graphs()
         if len(req.prompts) != 1:
             return DiffusionOutput(error="SAM3 segments exactly one image per request.", error_status_code=400)
         prompt = req.prompts[0]
