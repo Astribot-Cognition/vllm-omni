@@ -253,28 +253,24 @@ class Sam3ViTRotaryEmbedding(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     @torch.no_grad()
-    def forward(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
         with torch.autocast(device_type=position_ids.device.type, enabled=False):
             freqs = position_ids[..., None].float() * self.inv_freq.float()
             cos, sin = freqs.cos(), freqs.sin()
-        return self._recompose(cos), self._recompose(sin)
-
-    @staticmethod
-    def _recompose(freq: torch.Tensor) -> torch.Tensor:
-        freq_hw = torch.cat([freq[:, 0], freq[:, 1]], dim=-1)[None, ...]
-        return freq_hw.repeat_interleave(2, dim=-1)
+        # Adjacent channel pairs rotate by this complex factor; see apply_rotary_pos_emb_2d.
+        cos_hw = torch.cat([cos[:, 0], cos[:, 1]], dim=-1)[None, ...]
+        sin_hw = torch.cat([sin[:, 0], sin[:, 1]], dim=-1)[None, ...]
+        return torch.complex(cos_hw, sin_hw)
 
 
-def rotate_pairwise(x: torch.Tensor) -> torch.Tensor:
-    x1, x2 = x.view(*x.shape[:-1], -1, 2).unbind(dim=-1)
-    return torch.stack((-x2, x1), dim=-1).flatten(start_dim=-2)
+def apply_rotary_pos_emb_2d(q, k, rot):
+    """Rotate adjacent channel pairs of q and k by the complex factor ``rot``."""
 
+    def rotate(x: torch.Tensor) -> torch.Tensor:
+        x_complex = torch.view_as_complex(x.float().view(*x.shape[:-1], -1, 2))
+        return torch.view_as_real(x_complex * rot).view(*x.shape).type_as(x)
 
-def apply_rotary_pos_emb_2d(q, k, cos, sin):
-    q_embed, k_embed = q.float(), k.float()
-    q_embed = q_embed * cos + rotate_pairwise(q_embed) * sin
-    k_embed = k_embed * cos + rotate_pairwise(k_embed) * sin
-    return q_embed.type_as(q), k_embed.type_as(k)
+    return rotate(q), rotate(k)
 
 
 def _qkv_shard_loader(param: nn.Parameter, loaded_weight: torch.Tensor, shard_id: str | None = None) -> None:
@@ -303,7 +299,7 @@ class Sam3ViTRoPEAttention(nn.Module):
         batch_size, height, width, _ = hidden_states.shape
         shape = (batch_size, height * width, self.num_attention_heads, self.head_dim)
         query, key, value = (part.reshape(*shape).transpose(1, 2) for part in self.qkv(hidden_states).chunk(3, dim=-1))
-        query, key = apply_rotary_pos_emb_2d(query, key, *position_embeddings)
+        query, key = apply_rotary_pos_emb_2d(query, key, position_embeddings)
         output = F.scaled_dot_product_attention(query, key, value, scale=self.scaling)
         output = output.transpose(1, 2).reshape(batch_size, height, width, -1)
         return self.o_proj(output)
