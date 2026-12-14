@@ -191,8 +191,12 @@ def concat_padded_sequences(seq1, mask1, seq2, mask2):
 
 
 def key_padding_mask(mask: torch.Tensor | None) -> torch.Tensor | None:
-    """``[batch, kv]`` validity to an SDPA boolean mask (``True`` attends), or ``None`` without padding."""
-    if mask is None or bool(mask.all()):
+    """``[batch, kv]`` validity to an SDPA boolean mask (``True`` attends).
+
+    Never inspects the mask on the host: ``bool(mask.all())`` would synchronize
+    the device on every call, which a graph capture forbids.
+    """
+    if mask is None:
         return None
     return mask.bool()[:, None, None, :]
 
@@ -598,7 +602,13 @@ class Sam3GeometryEncoder(nn.Module):
         batch_size, num_boxes = boxes.shape[:2]
         height, width = vision_features.shape[-2:]
         boxes_embed = self.boxes_direct_project(boxes)
-        scale = torch.tensor([width, height, width, height], dtype=boxes.dtype, device=boxes.device).view(1, 1, 4)
+        # Build the scale on the device: a host tensor here is a host-to-device copy,
+        # which CUDA graph capture rejects.
+        scale = boxes.new_empty((1, 1, 4))
+        scale[..., 0] = width
+        scale[..., 1] = height
+        scale[..., 2] = width
+        scale[..., 3] = height
         boxes_xyxy = box_cxcywh_to_xyxy(boxes) * scale
         # roi_align has no bfloat16 kernel; float16 keeps it on device.
         dtype = torch.float16 if vision_features.dtype == torch.bfloat16 else vision_features.dtype
@@ -871,8 +881,13 @@ class Sam3Detector(nn.Module):
         self.mask_decoder = Sam3MaskDecoder(config.mask_decoder_config)
         self.dot_product_scoring = Sam3DotProductScoring(config.detr_decoder_config)
 
-    def encode_text(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-        hidden = self.text_encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+    def encode_text(self, input_ids: torch.Tensor) -> torch.Tensor:
+        # The text mask is applied by the caller through prompt_mask. Passing it to
+        # CLIP makes transformers build a causal mask with a host-side all() check,
+        # which a CUDA graph capture rejects; right padding plus the causal mask
+        # leave real-token hidden states unchanged, so the text tower runs without
+        # a padding mask.
+        hidden = self.text_encoder(input_ids=input_ids, attention_mask=None).last_hidden_state
         return self.text_projection(hidden)
 
     def forward(
@@ -885,7 +900,7 @@ class Sam3Detector(nn.Module):
     ) -> Sam3DetectorOutput:
         return self.detect(
             self.vision_encoder(pixel_values),
-            self.encode_text(input_ids, attention_mask),
+            self.encode_text(input_ids),
             attention_mask.bool(),
             input_boxes,
             input_boxes_labels,

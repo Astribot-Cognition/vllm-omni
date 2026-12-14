@@ -345,7 +345,7 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
                 prompt, padding="max_length", max_length=TEXT_MAX_LENGTH, truncation=True, return_tensors="pt"
             )
             mask = tokens["attention_mask"].to(self._device)
-            prompt_features.append((self.detector.encode_text(tokens["input_ids"].to(self._device), mask), mask.bool()))
+            prompt_features.append((self.detector.encode_text(tokens["input_ids"].to(self._device)), mask.bool()))
         state = Sam3VideoState(
             # Only the first frames' count matters (object-pointer window); a long video is "unbounded".
             num_frames=len(head) if len(head) < _POINTER_LOOKAHEAD else sys.maxsize,
