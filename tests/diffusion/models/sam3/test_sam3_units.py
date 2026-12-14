@@ -17,7 +17,13 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.models.sam3.pipeline_sam3 import Sam3Pipeline, parse_prompt_boxes
-from vllm_omni.diffusion.models.sam3.sam3_model import Sam3Detector, Sam3DetectorConfig, load_sam3_weights
+from vllm_omni.diffusion.models.sam3.sam3_model import (
+    Sam3Attention,
+    Sam3Detector,
+    Sam3DetectorConfig,
+    key_padding_mask,
+    load_sam3_weights,
+)
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -113,6 +119,35 @@ def test_detector_matches_transformers(reference, detector, with_boxes):
         actual = detector(pixel_values, input_ids, attention_mask, boxes, labels)
     for name in ("pred_masks", "pred_boxes", "pred_logits", "presence_logits", "semantic_seg"):
         torch.testing.assert_close(getattr(actual, name), getattr(expected, name), rtol=0, atol=1e-5, msg=name)
+
+
+def test_key_padding_mask_all_valid_is_explicit():
+    assert key_padding_mask(None) is None
+    mask = key_padding_mask(torch.ones(1, 5, dtype=torch.bool))
+    assert mask is not None and mask.dtype == torch.bool
+    assert mask.shape == (1, 1, 1, 5) and bool(mask.all())
+
+    torch.manual_seed(2)
+    attention = Sam3Attention(hidden_size=32, num_attention_heads=2).eval()
+    features = torch.randn(1, 5, 32)
+    with torch.no_grad():
+        torch.testing.assert_close(
+            attention(features, features, features),
+            attention(features, features, features, mask),
+            rtol=0,
+            atol=1e-6,
+        )
+
+
+def test_text_encoder_ignores_right_padding(detector):
+    input_ids, attention_mask = _text_inputs()
+    changed = input_ids.clone()
+    changed[:, 5:] = 33
+    with torch.no_grad():
+        first = detector.encode_text(input_ids)
+        second = detector.encode_text(changed)
+    valid = attention_mask[0].bool()
+    torch.testing.assert_close(first[0, valid], second[0, valid], rtol=0, atol=1e-6)
 
 
 def test_config_accepts_combined_video_checkpoint_layout():
