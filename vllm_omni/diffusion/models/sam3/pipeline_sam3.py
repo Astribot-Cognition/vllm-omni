@@ -210,7 +210,7 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
                 allow_patterns_overrides=["model.safetensors", "model-*.safetensors", "sam3*.safetensors"],
             )
         ]
-        self._detector_graph = build_fixed_graph_runner(od_config, self._detector_graph_forward, "SAM3 detector")
+        self._detector_graph_runner = build_fixed_graph_runner(od_config, self._detector_graph_forward, "SAM3 detector")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         tracker_tensors: list[tuple[str, torch.Tensor]] = []
@@ -280,7 +280,7 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
 
     def _should_pad_prompt_boxes(self, num_boxes: int) -> bool:
         """Whether a graph needs the box prompt padded to a fixed length."""
-        return self._detector_graph is not None and num_boxes < MAX_PROMPT_BOXES
+        return self._detector_graph_runner is not None and num_boxes < MAX_PROMPT_BOXES
 
     def _pad_prompt_boxes(
         self, box_tensor: torch.Tensor, label_tensor: torch.Tensor
@@ -344,13 +344,13 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
             "input_boxes": input_boxes,
             "input_boxes_labels": input_boxes_labels,
         }
-        if self._detector_graph is not None:
-            return self._detector_graph(**kwargs)
+        if self._detector_graph_runner is not None:
+            return self._detector_graph_runner(**kwargs)
         return self._detector_graph_forward(**kwargs)
 
     def _precapture_detector_graphs(self) -> None:
         """Capture the text-only and box-padded prompt shapes during startup warmup."""
-        runner = self._detector_graph
+        runner = self._detector_graph_runner
         if runner is None or not runner.enabled:
             return
         pixel_values = torch.zeros((1, 3, self.image_size, self.image_size), dtype=self._dtype, device=self._device)
@@ -475,7 +475,11 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
 
     @torch.inference_mode()
     def forward(self, req: DiffusionRequestBatch, **kwargs) -> DiffusionOutput:
-        if self._detector_graph is not None and callable(getattr(req, "is_dummy_run", None)) and req.is_dummy_run():
+        if (
+            self._detector_graph_runner is not None
+            and callable(getattr(req, "is_dummy_run", None))
+            and req.is_dummy_run()
+        ):
             self._precapture_detector_graphs()
         if len(req.prompts) != 1:
             return DiffusionOutput(error="SAM3 segments exactly one image per request.", error_status_code=400)

@@ -290,7 +290,8 @@ def test_multi_rank_xpu_stays_eager(platform, monkeypatch, device_type, multi_ra
     [
         (True, {}, True),
         (True, {"_denoise_graph_runner": None}, False),
-        (True, {"_detector_graph": None}, False),
+        (True, {"_detector_graph_runner": None}, False),
+        (True, {"_vae_cuda_graph": False}, True),
         (False, {}, False),
     ],
 )

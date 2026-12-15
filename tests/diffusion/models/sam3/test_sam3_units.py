@@ -123,7 +123,7 @@ def test_detector_matches_transformers(reference, detector, with_boxes):
 
 def test_prompt_boxes_pad_to_fixed_length(detector):
     pipeline = _pipeline(detector)
-    pipeline._detector_graph = object()
+    pipeline._detector_graph_runner = object()
     assert pipeline._should_pad_prompt_boxes(1)
     assert not pipeline._should_pad_prompt_boxes(MAX_PROMPT_BOXES)
     boxes, labels = pipeline._prompt_boxes([[16, 12, 80, 72]], [1], 160, 120)
@@ -136,7 +136,7 @@ def test_prompt_boxes_pad_to_fixed_length(detector):
         torch.tensor([[0.5, 0.5, 0.2, 0.2]], dtype=boxes.dtype).expand(MAX_PROMPT_BOXES - 1, 4),
     )
 
-    pipeline._detector_graph = None
+    pipeline._detector_graph_runner = None
     assert not pipeline._should_pad_prompt_boxes(1)
     boxes, labels = pipeline._prompt_boxes([[16, 12, 80, 72]], [1], 160, 120)
     assert boxes.shape == (1, 1, 4) and labels.tolist() == [[1]]
@@ -224,7 +224,7 @@ def _pipeline(detector) -> Sam3Pipeline:
     pipeline.detector = detector
     pipeline.tokenizer = _Tokenizer()
     pipeline.image_size = IMAGE_SIZE
-    pipeline._detector_graph = None
+    pipeline._detector_graph_runner = None
     return pipeline
 
 
