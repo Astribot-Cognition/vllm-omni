@@ -10,6 +10,9 @@ The Cosmos3-Nano joint pipeline graphs three fixed-shape forwards: the denoise
 step, VAE encode/decode, and the readout transformer. The readout heads
 stay eager because they use Python forward hooks.
 
+The SAM 3 image-segmentation pipeline graphs its detector for image requests:
+one graph for text-only prompts and one for box prompts padded to 64 boxes.
+
 It is off by default.
 
 ## Supported pipelines and platforms
@@ -19,6 +22,7 @@ It is off by default.
 | Wan2.1 / Wan2.2 (`Wan22Pipeline`) | `Wan DiT` |
 | Z-Image (`ZImagePipeline`) | `ZImage DiT` |
 | Cosmos3-Nano joint edit (`Cosmos3JointPipeline`) | `Cosmos3 joint DiT`, `Cosmos3 joint VAE encode`, `Cosmos3 joint VAE decode`, `Cosmos3 joint readout` |
+| SAM 3 image segmentation (`Sam3Pipeline`) | `SAM3 detector` |
 
 Capture and replay use the platform's graphed-forward class
 (`current_omni_platform.get_graphed_forward_cls()`: CUDA graphs on CUDA, XPU

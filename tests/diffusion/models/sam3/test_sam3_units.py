@@ -16,7 +16,7 @@ import PIL.Image
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.sam3.pipeline_sam3 import Sam3Pipeline, parse_prompt_boxes
+from vllm_omni.diffusion.models.sam3.pipeline_sam3 import MAX_PROMPT_BOXES, Sam3Pipeline, parse_prompt_boxes
 from vllm_omni.diffusion.models.sam3.sam3_model import (
     Sam3Attention,
     Sam3Detector,
@@ -121,6 +121,45 @@ def test_detector_matches_transformers(reference, detector, with_boxes):
         torch.testing.assert_close(getattr(actual, name), getattr(expected, name), rtol=0, atol=1e-5, msg=name)
 
 
+def test_prompt_boxes_pad_to_fixed_length(detector):
+    pipeline = _pipeline(detector)
+    pipeline._detector_graph_runner = object()
+    assert pipeline._should_pad_prompt_boxes(1)
+    assert not pipeline._should_pad_prompt_boxes(MAX_PROMPT_BOXES)
+    boxes, labels = pipeline._prompt_boxes([[16, 12, 80, 72]], [1], 160, 120)
+    assert boxes.shape == (1, MAX_PROMPT_BOXES, 4)
+    assert labels.shape == (1, MAX_PROMPT_BOXES)
+    assert labels[0, 0].item() == 1
+    assert labels[0, 1:].tolist() == [-10] * (MAX_PROMPT_BOXES - 1)
+    torch.testing.assert_close(
+        boxes[0, 1:],
+        torch.tensor([[0.5, 0.5, 0.2, 0.2]], dtype=boxes.dtype).expand(MAX_PROMPT_BOXES - 1, 4),
+    )
+
+    pipeline._detector_graph_runner = None
+    assert not pipeline._should_pad_prompt_boxes(1)
+    boxes, labels = pipeline._prompt_boxes([[16, 12, 80, 72]], [1], 160, 120)
+    assert boxes.shape == (1, 1, 4) and labels.tolist() == [[1]]
+
+
+def test_padded_box_prompt_matches_unpadded(detector):
+    torch.manual_seed(4)
+    pixel_values = torch.randn(1, 3, IMAGE_SIZE, IMAGE_SIZE)
+    input_ids, attention_mask = _text_inputs()
+    boxes = torch.tensor([[[0.4, 0.4, 0.3, 0.5]]])
+    labels = torch.tensor([[1]])
+    padded_boxes = torch.cat(
+        [boxes, torch.tensor([[[0.5, 0.5, 0.2, 0.2]]]).expand(1, 3, 4)],
+        dim=1,
+    )
+    padded_labels = torch.cat([labels, torch.full((1, 3), -10)], dim=1)
+    with torch.no_grad():
+        expected = detector(pixel_values, input_ids, attention_mask, boxes, labels)
+        actual = detector(pixel_values, input_ids, attention_mask, padded_boxes, padded_labels)
+    for name in ("pred_masks", "pred_boxes", "pred_logits", "presence_logits", "semantic_seg"):
+        torch.testing.assert_close(getattr(actual, name), getattr(expected, name), rtol=0, atol=1e-5, msg=name)
+
+
 def test_key_padding_mask_all_valid_is_explicit():
     assert key_padding_mask(None) is None
     mask = key_padding_mask(torch.ones(1, 5, dtype=torch.bool))
@@ -185,6 +224,7 @@ def _pipeline(detector) -> Sam3Pipeline:
     pipeline.detector = detector
     pipeline.tokenizer = _Tokenizer()
     pipeline.image_size = IMAGE_SIZE
+    pipeline._detector_graph_runner = None
     return pipeline
 
 

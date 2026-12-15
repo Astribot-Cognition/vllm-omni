@@ -285,13 +285,28 @@ def build_fixed_graph_runner(
     )
 
 
+def _pipeline_has_graph_runner(pipeline: Any) -> bool:
+    """Whether the pipeline declares a graph runner, denoise or fixed-shape.
+
+    Denoise pipelines assign ``_denoise_graph_runner``. Pipelines with fixed-shape
+    graphs assign a runner under a name ending in ``_graph_runner`` (``None`` when
+    the builder refused, which the builder already reports); either declaration
+    means ``diffusion_use_graph`` was consumed.
+    """
+    if hasattr(pipeline, "_denoise_graph_runner"):
+        return True
+    return any(name.endswith("_graph_runner") for name in vars(pipeline))
+
+
 def warn_if_denoise_graph_unsupported(od_config: Any, pipeline: Any) -> None:
     """Say so when ``diffusion_use_graph`` is set on a pipeline that never builds a runner.
 
-    Pipelines opt in by assigning ``self._denoise_graph_runner`` (``None`` when refused, which
-    :func:`build_denoise_graph_runner` already reports); anything else would ignore the flag silently.
+    Pipelines opt in by assigning a graph runner attribute: ``_denoise_graph_runner``
+    (``None`` when refused, which :func:`build_denoise_graph_runner` already reports),
+    or a fixed-shape runner such as ``_detector_graph_runner``. Anything else would ignore
+    the flag silently.
     """
-    if od_config.diffusion_use_graph and not hasattr(pipeline, "_denoise_graph_runner"):
+    if od_config.diffusion_use_graph and not _pipeline_has_graph_runner(pipeline):
         logger.warning(
             "diffusion_use_graph=True is ignored: %s does not support denoise graphs; running eager.",
             type(pipeline).__name__,
